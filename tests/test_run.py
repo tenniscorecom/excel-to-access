@@ -1,0 +1,194 @@
+"""年度の Excel → CSV → Access の流れを、本物の Excel ファイルと偽の Access で確かめる。"""
+
+import csv
+import datetime
+import os
+from pathlib import Path
+
+import pytest
+from comken import Config
+from comken.exceptions import ComkenError
+from comken.runtime import dry_run
+from openpyxl import Workbook
+
+from src import merge, run
+
+HEADERS = ["受付番号", "受付日", "金額"]
+DAY = datetime.datetime(2025, 4, 1)  # noqa: DTZ001  # Excel の日時はタイムゾーンを持たない
+
+
+def _make_excel(path: Path, rows: list[list[object]], headers: list[str] = HEADERS) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    workbook = Workbook()
+    sheet = workbook.active
+    assert sheet is not None
+    sheet.title = "明細"
+    for row in [headers, *rows]:
+        sheet.append(row)
+    workbook.create_sheet("使わないシート").append(["関係ない"])
+    workbook.save(path)
+
+
+class _FakeAccess:
+    """渡された CSV の行数を返すだけの Access。"""
+
+    result: str | None = None
+    calls: list[tuple[str, str]]
+
+    def __init__(self, path: Path, local_copy: bool) -> None:
+        # 一時コピーを開くと、結果が元の Access に残らない
+        assert local_copy is False
+
+    def __enter__(self) -> "_FakeAccess":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        pass
+
+    def run_function(self, name: str, year: str, folder: str) -> str:
+        type(self).calls.append((name, year))
+        return type(self).result or str(sum(len(rows) for rows in _read_year(Path(folder))))
+
+
+def _read_year(year_folder: Path) -> list[list[dict[str, str]]]:
+    tables = []
+    for path in sorted(year_folder.glob("*.csv")):
+        with path.open(encoding="utf-8-sig", newline="") as file:
+            tables.append(list(csv.DictReader(file)))
+    return tables
+
+
+@pytest.fixture
+def project(tmp_path, monkeypatch):
+    (tmp_path / "結果.accdb").write_bytes(b"")
+    (tmp_path / "config.ini").write_text(
+        "[FILES]\nINPUT_FOLDER = ./input/2025年度\nOUTPUT_FOLDER = ./output\n"
+        "ACCESS_PATH = ./結果.accdb\n[EXCEL]\nSHEET_NAME = 明細\nHEADER_ROW = 1\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(run, "config", Config(tmp_path / "config.ini"))
+    monkeypatch.setattr(run, "AccessDatabase", _FakeAccess)
+    monkeypatch.setattr(_FakeAccess, "calls", [], raising=False)
+    monkeypatch.setattr(_FakeAccess, "result", None)
+    return tmp_path
+
+
+class TestRun:
+    def test_merges_sheet_of_all_excels(self, project):
+        """中のフォルダの Excel も含めて 1 つの CSV にし、Access に渡す。"""
+        folder = project / "input/2025年度"
+        _make_excel(folder / "a.xlsx", [["001", DAY, 100], ["A03", None, "1,500"]])
+        _make_excel(folder / "下期/a.xlsx", [["002", DAY, -5]])
+        (folder / "~$a.xlsx").write_bytes(b"lock")
+
+        run.run()
+
+        (rows,) = _read_year(project / "output/2025年度")
+        assert [list(row.values()) for row in rows] == [
+            ["001", "2025-04-01 00:00:00", "100"],
+            ["A03", "", "1,500"],
+            ["002", "2025-04-01 00:00:00", "-5"],
+        ]
+        assert _FakeAccess.calls == [("ImportYear", "2025年度")]
+
+    def test_second_run_reads_only_changed_excel(self, project, monkeypatch):
+        """変わった Excel だけ読み直し、消えた Excel の行は残さない。"""
+        folder = project / "input/2025年度"
+        for name in ("a", "b", "c"):
+            _make_excel(folder / f"{name}.xlsx", [[name, DAY, 1]])
+        run.run()
+        converted = {
+            path.stem: path.stat().st_ino for path in (project / "output").rglob("*.xlsx.csv")
+        }
+
+        _make_excel(folder / "b.xlsx", [["b2", DAY, 1]])
+        later = (folder / "b.xlsx").stat().st_mtime + 10
+        os.utime(folder / "b.xlsx", (later, later))
+        (folder / "c.xlsx").unlink()
+        run.run()
+
+        (rows,) = _read_year(project / "output/2025年度")
+        assert [row["受付番号"] for row in rows] == ["a", "b2"]
+        after = {path.stem: path.stat().st_ino for path in (project / "output").rglob("*.xlsx.csv")}
+        assert after["a.xlsx"] == converted["a.xlsx"]
+        assert after["b.xlsx"] != converted["b.xlsx"]
+
+    def test_broken_excel_stops_before_merge(self, project):
+        """読めない Excel があれば全部の名前を出して止まり、欠けた年度の CSV は作らない。"""
+        folder = project / "input/2025年度"
+        _make_excel(folder / "a.xlsx", [["001", DAY, 100]])
+        (folder / "壊れ1.xlsx").write_bytes(b"x")
+        (folder / "壊れ2.xlsx").write_bytes(b"x")
+
+        with pytest.raises(ComkenError, match="2 件") as error:
+            run.run()
+
+        assert "壊れ1" in str(error.value)
+        assert "壊れ2" in str(error.value)
+        assert _read_year(project / "output/2025年度") == []
+        assert _FakeAccess.calls == []
+
+    @pytest.mark.parametrize("result", ["0", "ImportYear: クエリがありません"])
+    def test_access_failure_stops(self, project, monkeypatch, result):
+        """Access の行数が足りない・エラーの文が返ったときは成功にしない。"""
+        _make_excel(project / "input/2025年度/a.xlsx", [["001", DAY, 100]])
+        monkeypatch.setattr(_FakeAccess, "result", result)
+
+        with pytest.raises(ComkenError, match=result):
+            run.run()
+
+    def test_dry_run_writes_nothing(self, project):
+        _make_excel(project / "input/2025年度/a.xlsx", [["001", DAY, 100]])
+
+        with dry_run():
+            run.run()
+
+        assert not (project / "output").exists()
+        assert _FakeAccess.calls == []
+
+
+class TestMergeCsvs:
+    @staticmethod
+    def _make_csv(path: Path, text: str) -> Path:
+        path.write_text(text, encoding="utf-8-sig", newline="")
+        return path
+
+    def test_splits_before_limit_and_removes_old_files(self, tmp_path, monkeypatch):
+        """上限を超える前に次の CSV へ分け、分かれなくなったら古い 2 つ目を残さない。"""
+        year_folder = tmp_path / "2025年度"
+        year_folder.mkdir()
+        paths = [self._make_csv(tmp_path / f"{n}.csv", f"番号,金額\r\n{n},1\r\n") for n in "123"]
+        monkeypatch.setattr(merge, "MAX_CSV_BYTES", paths[0].stat().st_size * 2)
+
+        assert merge.merge_csvs(paths, year_folder) == 3
+        assert [len(rows) for rows in _read_year(year_folder)] == [2, 1]
+        assert "[2025年度_2.csv]" in (year_folder / "schema.ini").read_text(encoding="cp932")
+
+        monkeypatch.setattr(merge, "MAX_CSV_BYTES", 10_000)
+        merge.merge_csvs(paths, year_folder)
+        assert [len(rows) for rows in _read_year(year_folder)] == [3]
+
+    def test_reorders_columns_and_rejects_different_columns(self, tmp_path):
+        year_folder = tmp_path / "2025年度"
+        year_folder.mkdir()
+        first = self._make_csv(tmp_path / "a.csv", "番号,金額\r\n1,100\r\n")
+        swapped = self._make_csv(tmp_path / "b.csv", "金額,番号\r\n200,2\r\n")
+        added = self._make_csv(tmp_path / "c.csv", "番号,金額,備考\r\n3,300,x\r\n")
+
+        merge.merge_csvs([first, swapped], year_folder)
+        assert _read_year(year_folder)[0][1] == {"番号": "2", "金額": "200"}
+
+        with pytest.raises(ComkenError, match="備考"):
+            merge.merge_csvs([first, added], year_folder)
+
+    def test_schema_uses_memo_only_for_long_columns(self, tmp_path):
+        """255 文字を超える列だけ長いテキストにする（短いテキストだと後ろが切れる）。"""
+        year_folder = tmp_path / "2025年度"
+        year_folder.mkdir()
+        source = self._make_csv(tmp_path / "a.csv", f"番号,備考\r\n001,{'あ' * 256}\r\n")
+
+        merge.merge_csvs([source], year_folder)
+
+        schema = (year_folder / "schema.ini").read_text(encoding="cp932")
+        assert 'Col1="番号" Text Width 255' in schema
+        assert 'Col2="備考" Memo' in schema

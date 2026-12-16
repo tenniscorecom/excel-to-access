@@ -1,0 +1,21 @@
+# Ruff（リント・フォーマット）の設定。comken 本体と揃える。
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "PTH", "C4", "C90", "LOG", "G", "T20", "DTZ", "RUF", "TID"]
+ignore = [
+    # 日本語のコード・コメント・docstring を「紛らわしい文字」として大量に誤検知するため
+    "RUF001", "RUF002", "RUF003",
+]
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.pyright]
+# 開発時は隣接する comken リポジトリを直接参照する。実行環境では PYTHON_LIBRARY を使う。
+extraPaths = ["../comken"]

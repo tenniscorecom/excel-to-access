@@ -1,0 +1,3 @@
+# 参照・記録用。社内の環境では pip install は使わず、comken は共有サーバーを直接参照する。
+openpyxl
+pywin32
