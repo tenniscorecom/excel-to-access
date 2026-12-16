@@ -58,12 +58,21 @@ def _read_year(year_folder: Path) -> list[list[dict[str, str]]]:
     return tables
 
 
+def _read_numbers(year_folder: Path) -> dict[str, list[str]]:
+    names = sorted(path.stem for path in year_folder.glob("*.csv"))
+    return {
+        name: [row["番号"] for row in rows]
+        for name, rows in zip(names, _read_year(year_folder), strict=True)
+    }
+
+
 @pytest.fixture
 def project(tmp_path, monkeypatch):
     (tmp_path / "結果.accdb").write_bytes(b"")
     (tmp_path / "config.ini").write_text(
         "[FILES]\nINPUT_FOLDER = ./input/2025年度\nOUTPUT_FOLDER = ./output\n"
-        "ACCESS_PATH = ./結果.accdb\n[EXCEL]\nSHEET_NAME = 明細\nHEADER_ROW = 1\n",
+        "ACCESS_PATH = ./結果.accdb\n[EXCEL]\nSHEET_NAME = 明細\nHEADER_ROW = 1\n"
+        "DATE_COLUMN = 受付日\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(run, "config", Config(tmp_path / "config.ini"))
@@ -77,7 +86,7 @@ class TestRun:
     def test_merges_sheet_of_all_excels(self, project):
         """中のフォルダの Excel も含めて 1 つの CSV にし、Access に渡す。"""
         folder = project / "input/2025年度"
-        _make_excel(folder / "a.xlsx", [["001", DAY, 100], ["A03", None, "1,500"]])
+        _make_excel(folder / "a.xlsx", [["001", DAY, 100], ["A03", DAY, "1,500"]])
         _make_excel(folder / "下期/a.xlsx", [["002", DAY, -5]])
         (folder / "~$a.xlsx").write_bytes(b"lock")
 
@@ -86,7 +95,7 @@ class TestRun:
         (rows,) = _read_year(project / "output/2025年度")
         assert [list(row.values()) for row in rows] == [
             ["001", "2025-04-01 00:00:00", "100"],
-            ["A03", "", "1,500"],
+            ["A03", "2025-04-01 00:00:00", "1,500"],
             ["002", "2025-04-01 00:00:00", "-5"],
         ]
         assert _FakeAccess.calls == [("ImportYear", "2025年度")]
@@ -153,42 +162,64 @@ class TestMergeCsvs:
         path.write_text(text, encoding="utf-8-sig", newline="")
         return path
 
-    def test_splits_before_limit_and_removes_old_files(self, tmp_path, monkeypatch):
-        """上限を超える前に次の CSV へ分け、分かれなくなったら古い 2 つ目を残さない。"""
+    def test_splits_by_quarter_and_removes_old_files(self, tmp_path):
+        """日付の四半期で分け、読めない日付の行も捨てない。無くなった期間の CSV は残さない。"""
         year_folder = tmp_path / "2025年度"
         year_folder.mkdir()
-        paths = [self._make_csv(tmp_path / f"{n}.csv", f"番号,金額\r\n{n},1\r\n") for n in "123"]
-        monkeypatch.setattr(merge, "MAX_CSV_BYTES", paths[0].stat().st_size * 2)
+        # 1 つの Excel に複数の期間が混ざり、別の Excel に同じ期間の続きがある
+        first = self._make_csv(
+            tmp_path / "a.csv",
+            "番号,受付日\r\n1,2025-04-01 00:00:00\r\n2,2025-06-30 23:59:59\r\n"
+            "3,2025/7/1\r\n4,\r\n5,未定\r\n",
+        )
+        second = self._make_csv(
+            tmp_path / "b.csv",
+            "番号,受付日\r\n6,2025-05-10 09:00:00\r\n7,2025-12-31\r\n8,2026-03-31\r\n",
+        )
 
-        assert merge.merge_csvs(paths, year_folder) == 3
-        assert [len(rows) for rows in _read_year(year_folder)] == [2, 1]
-        assert "[2025年度_2.csv]" in (year_folder / "schema.ini").read_text(encoding="cp932")
+        assert merge.merge_csvs([first, second], year_folder, "受付日") == 8
 
-        monkeypatch.setattr(merge, "MAX_CSV_BYTES", 10_000)
-        merge.merge_csvs(paths, year_folder)
-        assert [len(rows) for rows in _read_year(year_folder)] == [3]
+        assert _read_numbers(year_folder) == {
+            "2025年04-06月": ["1", "2", "6"],
+            "2025年07-09月": ["3"],
+            "2025年10-12月": ["7"],
+            "2026年01-03月": ["8"],
+            "日付なし": ["4", "5"],
+        }
+        schema = (year_folder / "schema.ini").read_text(encoding="cp932")
+        for path in year_folder.glob("*.csv"):
+            assert f"[{path.name}]" in schema
+
+        merge.merge_csvs([second], year_folder, "受付日")
+        assert "日付なし" not in _read_numbers(year_folder)
+
+    def test_unknown_date_column_stops(self, tmp_path):
+        source = self._make_csv(tmp_path / "a.csv", "番号,受付日\r\n1,2025-04-01\r\n")
+
+        with pytest.raises(ComkenError, match="DATE_COLUMN"):
+            merge.merge_csvs([source], tmp_path, "受付日時")
 
     def test_reorders_columns_and_rejects_different_columns(self, tmp_path):
         year_folder = tmp_path / "2025年度"
         year_folder.mkdir()
-        first = self._make_csv(tmp_path / "a.csv", "番号,金額\r\n1,100\r\n")
-        swapped = self._make_csv(tmp_path / "b.csv", "金額,番号\r\n200,2\r\n")
-        added = self._make_csv(tmp_path / "c.csv", "番号,金額,備考\r\n3,300,x\r\n")
+        first = self._make_csv(tmp_path / "a.csv", "番号,受付日\r\n1,2025-04-01\r\n")
+        swapped = self._make_csv(tmp_path / "b.csv", "受付日,番号\r\n2025-04-02,2\r\n")
+        added = self._make_csv(tmp_path / "c.csv", "番号,受付日,備考\r\n3,2025-04-03,x\r\n")
 
-        merge.merge_csvs([first, swapped], year_folder)
-        assert _read_year(year_folder)[0][1] == {"番号": "2", "金額": "200"}
+        merge.merge_csvs([first, swapped], year_folder, "受付日")
+        assert _read_year(year_folder)[0][1] == {"番号": "2", "受付日": "2025-04-02"}
 
         with pytest.raises(ComkenError, match="備考"):
-            merge.merge_csvs([first, added], year_folder)
+            merge.merge_csvs([first, added], year_folder, "受付日")
 
     def test_schema_uses_memo_only_for_long_columns(self, tmp_path):
         """255 文字を超える列だけ長いテキストにする（短いテキストだと後ろが切れる）。"""
         year_folder = tmp_path / "2025年度"
         year_folder.mkdir()
-        source = self._make_csv(tmp_path / "a.csv", f"番号,備考\r\n001,{'あ' * 256}\r\n")
+        source = self._make_csv(tmp_path / "a.csv", f"番号,受付日,備考\r\n001,,{'あ' * 256}\r\n")
 
-        merge.merge_csvs([source], year_folder)
+        merge.merge_csvs([source], year_folder, "受付日")
 
         schema = (year_folder / "schema.ini").read_text(encoding="cp932")
         assert 'Col1="番号" Text Width 255' in schema
-        assert 'Col2="備考" Memo' in schema
+        assert 'Col3="備考" Memo' in schema

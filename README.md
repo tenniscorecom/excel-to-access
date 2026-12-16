@@ -1,12 +1,12 @@
 # excel-to-access
 
-年度分の大きな Excel（1 つ 23MB ほど、年度で 8〜9GB）から 1 シートだけを抜き出して年度の CSV にまとめ、
+年度分の大きな Excel（1 つ 23MB ほど、年度で 8〜9GB）から 1 シートだけを抜き出して四半期ごとの CSV にまとめ、
 Access には処理した結果だけを保存するツールです。
 
 ```
 年度のフォルダ（Excel 約 400 個、8〜9GB）
   ↓ 1 シートだけ抜き出す（4 本並行。変わっていない Excel は飛ばす）
-output/2025年度/2025年度.csv ＋ schema.ini
+output/2025年度/2025年04-06月.csv など 4 つ ＋ schema.ini
   ↓ Access はリンクで読むだけ（取り込まない）
 Access の結果の表（T_集計 など）だけが増える
 ```
@@ -25,7 +25,7 @@ Access の結果の表（T_集計 など）だけが増える
 |---|---|
 | `src/run.py` | 全体の流れと、Access との件数の突き合わせ |
 | `src/convert.py` | Excel の 1 シート → Excel ごとの CSV |
-| `src/merge.py` | Excel ごとの CSV → 年度の CSV と `schema.ini` |
+| `src/merge.py` | Excel ごとの CSV → 四半期の CSV と `schema.ini` |
 | `access/YearImport.bas` | Access に入れる VBA |
 | `access/クエリ例.sql` | Access に保存するクエリの見本 |
 

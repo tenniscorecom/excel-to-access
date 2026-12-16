@@ -21,10 +21,11 @@ ACCESS_FUNCTION = "ImportYear"
 
 
 def run() -> None:
-    """INPUT_FOLDER（年度のフォルダ）の Excel を 1 つの CSV にまとめ、Access で処理する。"""
+    """INPUT_FOLDER（年度のフォルダ）の Excel を四半期ごとの CSV にまとめ、Access で処理する。"""
     input_folder = config.FILES.INPUT_FOLDER
     sheet_name = str(config.EXCEL.SHEET_NAME)
     header_row = config.EXCEL.HEADER_ROW
+    date_column = str(config.EXCEL.DATE_COLUMN)
 
     excel_paths = _find_excels(input_folder)
     logger.info("%s の Excel: %d 件", input_folder.name, len(excel_paths))
@@ -40,7 +41,7 @@ def run() -> None:
         for path in excel_paths
     ]
     convert_excels(targets, sheet_name, header_row)
-    row_count = merge_csvs([csv_path for _, csv_path in targets], year_folder)
+    row_count = merge_csvs([csv_path for _, csv_path in targets], year_folder, date_column)
 
     if not config.FILES.ACCESS_PATH:
         logger.info("ACCESS_PATH が空なので、CSV を作るところまでで終わります")

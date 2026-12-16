@@ -1,10 +1,14 @@
-"""src/merge.py — Excel ごとの CSV を年度の CSV にまとめ、Access 用の schema.ini を添える。"""
+"""src/merge.py — Excel ごとの CSV を四半期ごとの CSV にまとめ、schema.ini を添える。"""
 
 import csv
 import logging
+from collections import Counter
 from collections.abc import Iterator, Sequence
+from contextlib import ExitStack
+from functools import lru_cache
 from pathlib import Path
 
+from comken.core.dates import parse_cell_date
 from comken.core.files import atomic_write, delete_files
 from comken.exceptions import ComkenError
 
@@ -12,45 +16,76 @@ from src.convert import CSV_ENCODING
 
 logger = logging.getLogger(__name__)
 
-# 1 つの CSV の上限。Access のテキスト読み込みは、4GB を超えた分の行をエラーも出さずに捨てる。
-# 2GB を超える CSV の報告もまちまちなので、2GB より手前で次のファイルに分ける
-MAX_CSV_BYTES = 1_900_000_000
+# CSV 1 つに入れる月数。Access のテキスト読み込みは、4GB を超えた分の行をエラーも出さずに捨てる。
+# 四半期でも大きすぎるときは 1（月ごと）にする
+MONTHS_PER_CSV = 3
+# 日付が空・日付として読めない行の行き先。捨てると件数が合わなくなるので残す
+NO_DATE_NAME = "日付なし"
 # Access の短いテキストに入る文字数と、1 つの表に置ける列数
 ACCESS_TEXT_LENGTH = 255
 ACCESS_MAX_COLUMNS = 255
 
 
-def merge_csvs(csv_paths: Sequence[Path], year_folder: Path) -> int:
-    """年度の CSV（``2025年度.csv``。大きければ ``2025年度_2.csv`` …）を作り、行数を返す。"""
+def merge_csvs(csv_paths: Sequence[Path], year_folder: Path, date_column: str) -> int:
+    """四半期の CSV（``2025年04-06月.csv`` など）を作り、全部の行数を返す。"""
     columns = _read_header(csv_paths[0])
     if len(columns) > ACCESS_MAX_COLUMNS:
         raise ComkenError(
             f"列が {len(columns)} 個あります。Access で扱えるのは {ACCESS_MAX_COLUMNS} 列までです。"
         )
+    if date_column not in columns:
+        raise ComkenError(
+            f"日付の列「{date_column}」がありません。ある列: {columns}\n"
+            "対処: config.ini の DATE_COLUMN を、Excel の見出しと同じ文字にしてください。"
+        )
     _check_headers(csv_paths, columns)
 
-    # 分かれる数が前回より減ったとき、残った古い CSV まで Access が読まないよう先に消す
+    # 前回だけあった期間の古い CSV まで Access が読まないよう、先に消す
     delete_files(year_folder.glob("*.csv"))
-    row_count = 0
+    date_index = columns.index(date_column)
+    writers = {}
+    row_counts: Counter[str] = Counter()
     long_columns: set[str] = set()
-    names: list[str] = []
-    for number, group in enumerate(_split_by_size(csv_paths), start=1):
-        name = f"{year_folder.name}.csv" if number == 1 else f"{year_folder.name}_{number}.csv"
-        names.append(name)
-        with (
-            atomic_write(year_folder / name) as temp_path,
-            temp_path.open("w", encoding=CSV_ENCODING, newline="") as file,
-        ):
-            writer = csv.writer(file)
-            writer.writerow(columns)
-            for row in _iter_rows(group, columns):
-                writer.writerow(row)
-                row_count += 1
-                if max(map(len, row)) > ACCESS_TEXT_LENGTH:
-                    long_columns.update(_long_columns(columns, row))
+    with ExitStack() as stack:
+        for row in _iter_rows(csv_paths, columns):
+            # 時刻を落として渡すと、同じ日の行は覚えた結果で済む（何百万行あるので効く）
+            period = _period_name(row[date_index].split(" ")[0])
+            if period not in writers:
+                temp_path = stack.enter_context(atomic_write(year_folder / f"{period}.csv"))
+                file = stack.enter_context(temp_path.open("w", encoding=CSV_ENCODING, newline=""))
+                writers[period] = csv.writer(file)
+                writers[period].writerow(columns)
+            writers[period].writerow(row)
+            row_counts[period] += 1
+            if max(map(len, row)) > ACCESS_TEXT_LENGTH:
+                long_columns.update(_long_columns(columns, row))
+
+    names = [f"{period}.csv" for period in row_counts]
     _write_schema(year_folder / "schema.ini", names, columns, long_columns)
-    logger.info("年度の CSV: %s（%d 行）", "、".join(names), row_count)
-    return row_count
+    for period, row_count in sorted(row_counts.items()):
+        size_mb = (year_folder / f"{period}.csv").stat().st_size // (1024 * 1024)
+        logger.info("%s.csv: %d 行（%d MB）", period, row_count, size_mb)
+    if row_counts[NO_DATE_NAME]:
+        logger.warning(
+            "「%s」が日付として読めない行が %d 行あり、%s.csv に入れました",
+            date_column,
+            row_counts[NO_DATE_NAME],
+            NO_DATE_NAME,
+        )
+    return row_counts.total()
+
+
+# 何百万行でも日付の種類は年度で 366 ほどなので、一度読んだ日付は覚えておく
+@lru_cache(maxsize=10_000)
+def _period_name(date_text: str) -> str:
+    date = parse_cell_date(date_text)
+    if date is None:
+        return NO_DATE_NAME
+    first_month = date.month - (date.month - 1) % MONTHS_PER_CSV
+    last_month = first_month + MONTHS_PER_CSV - 1
+    if first_month == last_month:
+        return f"{date.year}年{first_month:02}月"
+    return f"{date.year}年{first_month:02}-{last_month:02}月"
 
 
 def _read_header(csv_path: Path) -> list[str]:
@@ -72,19 +107,6 @@ def _check_headers(csv_paths: Sequence[Path], columns: list[str]) -> None:
             + "\n".join(different)
             + "\n対処: Excel の見出しをそろえるか、年度のフォルダを分けてください。"
         )
-
-
-def _split_by_size(csv_paths: Sequence[Path]) -> list[list[Path]]:
-    groups: list[list[Path]] = [[]]
-    total = 0
-    for path in csv_paths:
-        size = path.stat().st_size
-        if groups[-1] and total + size > MAX_CSV_BYTES:
-            groups.append([])
-            total = 0
-        groups[-1].append(path)
-        total += size
-    return groups
 
 
 def _iter_rows(csv_paths: Sequence[Path], columns: list[str]) -> Iterator[list[str]]:

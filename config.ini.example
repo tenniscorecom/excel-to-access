@@ -20,3 +20,5 @@ ACCESS_PATH =
 ; 読むシートの名前と、見出しが何行目にあるか
 SHEET_NAME = 明細
 HEADER_ROW = 1
+; 四半期に分けるときに見る日付の列（見出しと同じ文字で書く）
+DATE_COLUMN = 受付日
