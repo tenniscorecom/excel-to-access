@@ -1,0 +1,6 @@
+* text=auto
+
+# ZIP でダウンロードしても CRLF のまま届くように、変換せずに置く。
+# LF になると、VBA の取り込みと cmd.exe での実行が崩れる
+*.bat -text
+*.bas -text
