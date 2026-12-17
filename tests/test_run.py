@@ -80,12 +80,12 @@ def _set_input(monkeypatch: pytest.MonkeyPatch, project: Path, folder: Path) -> 
 def project(tmp_path, monkeypatch):
     (tmp_path / "結果.accdb").write_bytes(b"")
     (tmp_path / "config.ini").write_text(
-        "[FILES]\nINPUT_FOLDER = ./input/2025年度\nOUTPUT_FOLDER = ./output\n"
-        "ACCESS_PATH = ./結果.accdb\n[EXCEL]\nSHEET_NAME = 明細\nHEADER_ROW = 1\n"
-        "LAST_COLUMN = 金額\n"
-        "RENAME_COLUMNS = [A: 番号 → 受付番号]\n",
-        encoding="utf-8",
+        "[FILES]\nINPUT_FOLDER = ./input/2025年度\n", encoding="utf-8"
     )
+    monkeypatch.setattr(run, "OUTPUT_FOLDER", tmp_path / "output")
+    monkeypatch.setattr(run, "ACCESS_PATH", tmp_path / "結果.accdb")
+    monkeypatch.setattr(run, "LAST_COLUMN", "金額")
+    monkeypatch.setattr(run, "RENAME_COLUMNS", {"A": ("番号", "受付番号")})
     monkeypatch.setattr(run, "config", Config(tmp_path / "config.ini"))
     monkeypatch.setattr(run, "AccessDatabase", _FakeAccess)
     monkeypatch.setattr(_FakeAccess, "calls", [], raising=False)
@@ -206,9 +206,9 @@ def _merge(
     csv_paths: list[Path],
     year_folder: Path,
     last_column: str = "",
-    renames: tuple[str, ...] = (),
+    renames: dict[str, tuple[str, str]] | None = None,
 ) -> int:
-    return merge.merge_csvs({year_folder: csv_paths}, last_column, renames)[year_folder]
+    return merge.merge_csvs({year_folder: csv_paths}, last_column, renames or {})[year_folder]
 
 
 class TestMergeCsvs:
@@ -279,7 +279,7 @@ class TestMergeCsvs:
             tmp_path / "b.csv", "受付日,備考,追加,最後,メモ\r\n2025-04-02,い,ろ,は,に\r\n"
         )
 
-        _merge([first, shifted], year_folder, "最後", ("C: 備考 → 完了備考",))
+        _merge([first, shifted], year_folder, "最後", {"C": ("備考", "完了備考")})
 
         assert _read_year(year_folder)[0] == [
             {
@@ -303,10 +303,9 @@ class TestMergeCsvs:
     @pytest.mark.parametrize(
         ("last_column", "renames", "message"),
         [
-            ("無い列", (), "LAST_COLUMN"),
-            ("", (), "見出しが空の列があります.*\n.*C 列"),
-            ("備考", ("B: 違う見出し → x",), "どの Excel にもありません"),
-            ("備考", ("B 備考",), "書き方が違います"),
+            ("無い列", {}, "LAST_COLUMN"),
+            ("", {}, "見出しが空の列があります.*\n.*C 列"),
+            ("備考", {"B": ("違う見出し", "x")}, "どの Excel にもありません"),
         ],
     )
     def test_wrong_column_settings_stop(self, tmp_path, last_column, renames, message):

@@ -24,9 +24,9 @@
 | Access での処理に失敗しました: … クエリがありません | `QA_年度削除_` / `QA_年度追加_` のクエリが無い | `docs/使い方.md` の「Access を用意する」をやる |
 | Access での処理に失敗しました: … パラメーターが少なすぎます | クエリに書いた列名が CSV の見出しと違う | `T_明細` を開いて列名を確かめ、クエリを直す |
 | Access が読んだ行数 … が、CSV の行数 … と違います | CSV の一部を Access が読めていない | 結果は使わない。4GB に近い CSV があれば月ごとに分ける（`docs/使い方.md` の「四半期でも CSV が大きすぎるとき」）。無ければ管理者へ |
-| 最後の列「…」がどの Excel にもありません | `LAST_COLUMN` が Excel の見出しと違う | `config.ini` の `LAST_COLUMN` を見出しと同じ文字にする |
+| 最後の列「…」がどの Excel にもありません | `LAST_COLUMN` が Excel の見出しと違う | `src/constants.py` の `LAST_COLUMN` を見出しと同じ文字にする |
 | 見出しが空の列があります | 残す範囲に、見出しの無い列がある | `RENAME_COLUMNS` で名前を付けるか、`LAST_COLUMN` をその列より左にする |
-| RENAME_COLUMNS に書いた列と見出しの組が … | 列記号か「今の見出し」が Excel と違う | Excel を開いて列記号と見出しを確かめ、`config.ini` を直す |
+| RENAME_COLUMNS に書いた列と見出しの組が … | 列記号か「今の見出し」が Excel と違う | Excel を開いて列記号と見出しを確かめ、`src/constants.py` を直す |
 | `ModuleNotFoundError: No module named 'comken'` | 共有サーバーの comken を読み込めない | 共有サーバーに繋がっているか確認する。繋がっているなら `実行.bat` の `PYTHON_LIBRARY` の場所が正しいかを管理者に確認する |
 
 ---

@@ -23,6 +23,7 @@ Access の結果の表（T_集計 など）だけが増える
 
 | ファイル | 中身 |
 |---|---|
+| **`src/constants.py`** | **直すところ。読むシート・列・出力先・Access の場所・速さ** |
 | `src/run.py` | 全体の流れと、Access との件数の突き合わせ |
 | `src/convert.py` | Excel の 1 シート → Excel ごとの CSV |
 | `src/sheet.py` | Excel の 1 シートを速く読む |

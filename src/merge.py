@@ -15,13 +15,11 @@ from comken.core.files import atomic_write, delete_files
 from comken.exceptions import ComkenError
 from openpyxl.utils import get_column_letter
 
-from src.convert import CSV_ENCODING, WORKER_COUNT
+from src.constants import MONTHS_PER_CSV, WORKER_COUNT
+from src.convert import CSV_ENCODING
 
 logger = logging.getLogger(__name__)
 
-# CSV 1 つに入れる月数。Access のテキスト読み込みは、4GB を超えた分の行をエラーも出さずに捨てる。
-# 四半期でも大きすぎるときは 1（月ごと）にする
-MONTHS_PER_CSV = 3
 # ファイル名に日付が無い Excel の行き先。捨てると件数が合わなくなるので残す
 NO_DATE_NAME = "日付なし"
 # Access の短いテキストに入る文字数と、1 つの表に置ける列数
@@ -30,22 +28,27 @@ ACCESS_MAX_COLUMNS = 255
 
 
 def merge_csvs(
-    years: Mapping[Path, Sequence[Path]], last_column: str, rename_texts: Sequence[str]
+    years: Mapping[Path, Sequence[Path]],
+    last_column: str,
+    rename_columns: Mapping[str, tuple[str, str]],
 ) -> dict[Path, int]:
     """年度のフォルダごとに四半期の CSV（``2025年04-06月.csv`` など）を作り、行数を返す。
 
     ``years`` は、年度のフォルダ → その年度の Excel ごとの CSV。
     どの四半期に入れるかは、Excel のファイル名の日付で決める。
-    ``last_column`` より右の列は捨てる。``rename_texts`` は ``BK: 備考 → 備考（完了）`` の形。
+    ``last_column`` より右の列は捨てる。``rename_columns`` は
+    列記号 →（今の見出し, 新しい見出し）。
     """
     csv_paths = [path for paths in years.values() for path in paths]
-    headers = _name_columns(csv_paths, last_column, _parse_renames(rename_texts))
+    # 「BK」のような列記号を、左から何番目の列かに直す
+    renames = {column_number(letter): names for letter, names in rename_columns.items()}
+    headers = _name_columns(csv_paths, last_column, renames)
     # 同じクエリがどの年度にも使えるよう、列は全部の年度でそろえる
     columns = _collect_columns(headers)
     if last_column and last_column not in columns:
         raise ComkenError(
             f"最後の列「{last_column}」がどの Excel にもありません。ある列: {columns}\n"
-            "対処: config.ini の LAST_COLUMN を、Excel の見出しと同じ文字にしてください。"
+            "対処: src/constants.py の LAST_COLUMN を、Excel の見出しと同じ文字にしてください。"
         )
     if len(columns) > ACCESS_MAX_COLUMNS:
         raise ComkenError(
@@ -62,6 +65,7 @@ def merge_csvs(
             output_path = year_folder / f"{_period_name(path)}.csv"
             sources.setdefault(output_path, {})[path] = headers[path]
 
+    # 四半期 1 つを 1 本の Python に任せ、全部の四半期を同時に作る
     row_counts = dict.fromkeys(years, 0)
     long_columns: set[str] = set()
     with ProcessPoolExecutor(max_workers=WORKER_COUNT) as executor:
@@ -82,6 +86,7 @@ def merge_csvs(
                 size_mb,
             )
 
+    # schema.ini は、年度のフォルダごとに 1 つ置く
     for year_folder in years:
         csv_names = [path.name for path in sources if path.parent == year_folder]
         _write_schema(year_folder / "schema.ini", csv_names, columns, long_columns)
@@ -124,6 +129,7 @@ def _period_name(csv_path: Path) -> str:
     date = date_in_name(csv_path.name)
     if date is None:
         return NO_DATE_NAME
+    # 例: 5 月 → 4〜6 月、1 月 → 1〜3 月
     first_month = date.month - (date.month - 1) % MONTHS_PER_CSV
     last_month = first_month + MONTHS_PER_CSV - 1
     if first_month == last_month:
@@ -136,25 +142,11 @@ def _read_header(csv_path: Path) -> list[str]:
         return next(csv.reader(file))
 
 
-def _parse_renames(texts: Sequence[str]) -> dict[int, tuple[str, str]]:
-    """``BK: 備考 → 備考（完了）`` を、列番号 → （今の見出し, 新しい見出し）にする。"""
-    renames = {}
-    for text in texts:
-        letter, colon, names = text.partition(":")
-        old, arrow, new = names.partition("→")
-        if not colon or not arrow or not new.strip():
-            raise ComkenError(
-                f"RENAME_COLUMNS の書き方が違います: {text}\n"
-                "対処: 「BK: 今の見出し → 新しい見出し」の形で書いてください。"
-            )
-        renames[column_number(letter.strip())] = (old.strip(), new.strip())
-    return renames
-
-
 def _name_columns(
     csv_paths: Sequence[Path], last_column: str, renames: dict[int, tuple[str, str]]
 ) -> dict[Path, list[str]]:
     """CSV ごとに、付け替えと切り落としを済ませた見出しを返す。"""
+    # 付け替えが 1 回も使われなければ、書き間違いとして後で知らせる
     headers: dict[Path, list[str]] = {}
     used_renames: set[int] = set()
     errors = []
@@ -172,8 +164,10 @@ def _name_columns(
                 count += 1
                 name = f"{base_name}_{count}"
             names.append(name)
+            # 最後に残す列まで来たら、その右は見ない
             if name == last_column:
                 break
+        # 残した範囲に見出しの無い列があると、Access の列名にできない
         blanks = [get_column_letter(number) for number, name in enumerate(names, 1) if not name]
         if blanks:
             errors.append(f"{path.stem}: {', '.join(blanks)} 列")
@@ -182,7 +176,7 @@ def _name_columns(
         raise ComkenError(
             "見出しが空の列があります。\n"
             + "\n".join(errors)
-            + "\n対処: config.ini の RENAME_COLUMNS に「BK:  → 新しい見出し」の形で名前を書くか、"
+            + "\n対処: src/constants.py の RENAME_COLUMNS で名前を付けるか、"
             "LAST_COLUMN でその列より左を最後にしてください。"
         )
     unused = [
@@ -200,6 +194,7 @@ def _name_columns(
 
 def _collect_columns(headers: dict[Path, list[str]]) -> list[str]:
     """全部の Excel の見出しを集める。途中から出てきた列は右端に足す。"""
+    # 見出し → その見出しがある Excel の名前。初めて出た順に並ぶ
     excel_names: dict[str, list[str]] = {}
     for path, names in headers.items():
         for column in names:

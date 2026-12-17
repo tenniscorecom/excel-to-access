@@ -1,0 +1,44 @@
+"""直すところ。読む Excel・場所・速さを変えるときは、このファイルだけを直す。
+
+実行のたびに変える「どの年度を処理するか」（INPUT_FOLDER）だけは、``config.ini`` にある。
+"""
+
+import os
+from pathlib import Path
+
+from comken.core.files import project_dir
+
+# ━━ 1. 読む Excel ━━
+
+# 読むシートの名前と、見出しが何行目にあるか（変えると、Excel を全部読み直す）
+SHEET_NAME = "明細"
+HEADER_ROW = 1
+# 最後に残す列の見出し。これより右の列は捨てる。"" にすると全部の列を残す。
+# 下の RENAME_COLUMNS で名前を変える列なら、変えた後の名前を書く
+LAST_COLUMN = ""
+# 見出しの付け替え。"列記号": ("今の見出し", "新しい見出し") を 1 行ずつ書く。例:
+#   "BJ": ("備考", "備考（受付）"),
+#   "BK": ("備考", "備考（完了）"),
+# その列の見出しが「今の見出し」と同じ Excel だけ変える。見出しが空の列は ("", "新しい見出し")。
+# 付け替えない同じ見出しは、左から 備考、備考_2、備考_3 になる
+RENAME_COLUMNS: dict[str, tuple[str, str]] = {}
+
+# ━━ 2. 場所 ━━
+
+# CSV の出力先。この下に年度のフォルダができる。1 年度で 10GB ほど空けておく（5 年度なら 50GB）。
+# 共有フォルダではなく、動かす PC の中にする（Access が何GBも読むため）
+OUTPUT_FOLDER: Path = project_dir() / "output"
+# 結果をためる Access。書き方の例: Path(r"C:\作業\結果.accdb")
+# None にすると、CSV を作るところまでで終わる
+ACCESS_PATH: Path | None = None
+# 何年度分もまとめて処理するとき、名前がこれで終わるフォルダを 1 年度分とみなす
+YEAR_FOLDER_SUFFIX = "年度"
+
+# ━━ 3. 大きさと速さ ━━
+
+# CSV 1 つに入れる月数。3 = 四半期、1 = 月ごと。
+# Access は CSV の 4GB を超えた分の行をエラーも出さずに捨てるので、4GB に近ければ 1 にする
+MONTHS_PER_CSV = 3
+# 同時に動かす本数。CPU の数より増やしても速くならない。メモリは 1 本で 200MB ほど使うので、
+# 8GB の PC でも動くよう 16 本までにする。ほかの作業が重くなるときは 4 などに減らす
+WORKER_COUNT = min(os.cpu_count() or 1, 16)

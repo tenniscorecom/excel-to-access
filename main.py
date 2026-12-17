@@ -32,9 +32,6 @@ if __name__ == "__main__":
     # 単体で動かすので、ログの出力先をここで用意する（コンソールと logs/local-YYYY-MM-DD.log）。
     comken_logger.setup_local_logging()
     try:
-        # config.ini の項目が足りない場合は src/run.py 内で `config.XXX.YYY` を
-        # 参照した時点で ConfigKeyNotFoundError が出る（事前チェック不要）。
-
         with debug():
             main()
     except ConfigCreatedError as e:

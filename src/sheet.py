@@ -56,6 +56,8 @@ def read_sheet(path: Path, sheet_name: str, header_row: int) -> list[list[object
 
 
 def _read_values(path: Path, sheet_name: str, header_row: int) -> list[list[object]]:
+    # Excel のファイルの中身は、XML が入った ZIP。openpyxl に開いてもらい、
+    # シート 1 枚の XML だけを自分で読む
     reader = _BookReader(path, read_only=True, data_only=True)
     with reader.archive:
         reader.read()
@@ -63,6 +65,7 @@ def _read_values(path: Path, sheet_name: str, header_row: int) -> list[list[obje
         if sheet_name not in book.sheetnames:
             raise ComkenError(f"シート「{sheet_name}」がありません。あるシート: {book.sheetnames}")
         with book[sheet_name]._get_source() as source:
+            # 日付など、自分で読まないセルを openpyxl に読んでもらうための準備
             parser = WorkSheetParser(
                 source,
                 reader.shared_strings,
@@ -76,11 +79,13 @@ def _read_values(path: Path, sheet_name: str, header_row: int) -> list[list[obje
             for _, element in iterparse(source):
                 if element.tag != _ROW:
                     continue
+                # 行番号が書いていないファイルもあるので、そのときは前の行の次とみなす
                 row_number = int(element.get("r", row_number + 1))
                 if row_number >= header_row:
                     row = _read_row(element, parser)
                     if any(value is not None and value != "" for value in row):
                         rows.append(row)
+                # 読み終えた行はすぐに捨てて、メモリを使い過ぎないようにする
                 element.clear()
             return rows
 
@@ -97,9 +102,11 @@ def _read_row(element: Element, parser: WorkSheetParser) -> list[object]:
             if blank_count:
                 row.extend([None] * blank_count)
 
+        # kind はセルの種類（s: 文字の一覧の番号、n: 数値）。値は最後の <v> に入っている
         kind = cell.get("t", "n")
         last = cell[-1] if len(cell) else None
         text = last.text if last is not None and last.tag == _VALUE else None
+        # 文字。値は「文字の一覧の何番目か」なので、一覧から引く
         if text and kind == "s":
             row.append(strings[int(text)])
         elif text and kind == "n" and int(cell.get("s", 0)) not in date_formats:
