@@ -82,7 +82,7 @@ class TestReadSheet:
         path = tmp_path / "a.xlsx"
         workbook.save(path)
 
-        rows = _fill(sheet.read_sheet(path, "明細", 2, 7), 7)
+        rows = _fill(sheet.read_sheet(path, "明細", 2, ["文字"]), 7)
 
         assert repr(rows) == repr(_read_by_openpyxl(path, 2))
         assert len(rows) == 5
@@ -92,7 +92,7 @@ class TestReadSheet:
         path = tmp_path / "a.xlsx"
         _write_excel_form(path, _EXCEL_ROWS)
 
-        rows = _fill(sheet.read_sheet(path, "明細", 1, 3), 3)
+        rows = _fill(sheet.read_sheet(path, "明細", 1, ["太字と普通"]), 3)
 
         assert rows == [
             ["普通", None, "太字 と普通"],
@@ -107,14 +107,14 @@ class TestReadSheet:
         _write_excel_form(path, '<row r="1"><c r="A1"><f>1+1</f></c></row>')
         monkeypatch.setattr(sheet, "Excel", _FakeExcel)
 
-        assert sheet.read_sheet(path, "明細", 1, 1) == [[2]]
+        assert sheet.read_sheet(path, "明細", 1, ["番号"]) == [["番号"], [2]]
 
     def test_missing_sheet_shows_names(self, tmp_path):
         path = tmp_path / "a.xlsx"
         _write_excel_form(path, "")
 
         with pytest.raises(ComkenError, match=r"「無い」.*明細"):
-            sheet.read_sheet(path, "無い", 1, 1)
+            sheet.read_sheet(path, "無い", 1, ["番号"])
 
 
 class _FakeExcel:
@@ -130,4 +130,4 @@ class _FakeExcel:
         pass
 
     def _read_computed_rows(self, sheet_name: str, min_row: int) -> list[tuple[object, ...]]:
-        return [(2, "右の列"), (None, "右の列")]
+        return [("番号", "右の列"), (2, "右の列"), (None, "右の列")]

@@ -16,7 +16,7 @@ from comken.exceptions import ComkenError
 from openpyxl.utils import get_column_letter
 
 from src.constants import MONTHS_PER_CSV, WORKER_COUNT
-from src.convert import CSV_ENCODING
+from src.convert import CSV_ENCODING, read_header
 
 logger = logging.getLogger(__name__)
 
@@ -28,22 +28,20 @@ ACCESS_MAX_COLUMNS = 255
 
 
 def merge_csvs(
-    years: Mapping[Path, Sequence[Path]],
-    last_column: str,
-    rename_columns: Mapping[str, str],
+    years: Mapping[Path, Sequence[Path]], rename_columns: Mapping[str, str]
 ) -> dict[Path, int]:
     """年度のフォルダごとに四半期の CSV（``2025年04-06月.csv`` など）を作り、行数を返す。
 
     ``years`` は、年度のフォルダ → その年度の Excel ごとの CSV。
     どの四半期に入れるかは、Excel のファイル名の日付で決める。
-    ``last_column`` は、Excel から読んだ最後の列の列記号。
     ``rename_columns`` は、列記号 → 付けたい名前。
     """
     csv_paths = [path for paths in years.values() for path in paths]
     # 「BK」のような列記号を、左から何番目の列かに直す
     renames = {column_number(letter): name for letter, name in rename_columns.items()}
-    old_headers = {path: _read_header(path) for path in csv_paths}
-    _report_old_names(old_headers, column_number(last_column), renames)
+    old_headers = {path: read_header(path) for path in csv_paths}
+    _report_column_counts(old_headers)
+    _report_renames(old_headers, renames)
     headers = {path: _name_columns(names, renames) for path, names in old_headers.items()}
     _check_blank_names(headers)
     # 同じクエリがどの年度にも使えるよう、列は全部の年度でそろえる
@@ -135,36 +133,44 @@ def _period_name(csv_path: Path) -> str:
     return f"{date.year}年{first_month:02}-{last_month:02}月"
 
 
-def _read_header(csv_path: Path) -> list[str]:
-    with csv_path.open(encoding=CSV_ENCODING, newline="") as file:
-        return next(csv.reader(file))
+def _report_column_counts(old_headers: dict[Path, list[str]]) -> None:
+    """どの列まで読んだかをログに出す。Excel によって違えば、途中の列が増減している。"""
+    # 最後の列の記号 → そこまで読んだ Excel の名前
+    excel_names: dict[str, list[str]] = {}
+    for path, names in old_headers.items():
+        excel_names.setdefault(get_column_letter(len(names)), []).append(path.stem)
+    details = "、".join(
+        f"{letter} 列まで {len(names)} 件（{names[0]} など）"
+        for letter, names in excel_names.items()
+    )
+    if len(excel_names) == 1:
+        logger.info("読んだ範囲: %s", details)
+    else:
+        logger.warning(
+            "読んだ範囲が Excel によって違います（途中の列が増減しています）: %s。"
+            "RENAME_COLUMNS に書いた列記号が、ずれていないか確かめてください",
+            details,
+        )
 
 
-def _report_old_names(
-    old_headers: dict[Path, list[str]], last_number: int, renames: dict[int, str]
-) -> None:
-    """列記号で指定した列の、元の見出しをログに出す。
+def _report_renames(old_headers: dict[Path, list[str]], renames: dict[int, str]) -> None:
+    """付け替える列の、元の見出しをログに出す。
 
     列記号は見出しを見ずに使うので、書き間違いと、列がずれた Excel に気づけるようにするため。
     """
-    for number in sorted({last_number, *renames}):
+    for number, new_name in renames.items():
         letter = get_column_letter(number)
-        if number in renames and all(number > len(names) for names in old_headers.values()):
+        if all(number > len(names) for names in old_headers.values()):
             raise ComkenError(
                 f"RENAME_COLUMNS に書いた {letter} 列が、どの Excel にもありません。\n"
-                "対処: 列記号を直すか、LAST_COLUMN より右の列なら、その行を消してください。"
+                "対処: 列記号を直すか、LAST_COLUMN_NAMES より右の列なら、その行を消してください。"
             )
         # 元の見出し → その見出しだった Excel の名前
         excel_names: dict[str, list[str]] = {}
         for path, names in old_headers.items():
             old_name = names[number - 1] if number <= len(names) else ""
             excel_names.setdefault(old_name or "見出しなし", []).append(path.stem)
-        if number in renames:
-            logger.info(
-                "%s 列の見出し %s を「%s」に変えました", letter, list(excel_names), renames[number]
-            )
-        if number == last_number:
-            logger.info("%s 列（見出し %s）まで読みました", letter, list(excel_names))
+        logger.info("%s 列の見出し %s を「%s」に変えました", letter, list(excel_names), new_name)
         # 元の見出しが 1 種類でなければ、列のずれた Excel が混ざっているかもしれない
         if len(excel_names) > 1:
             logger.warning(

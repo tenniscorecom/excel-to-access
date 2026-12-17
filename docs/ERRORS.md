@@ -24,9 +24,10 @@
 | Access での処理に失敗しました: … クエリがありません | `QA_年度削除_` / `QA_年度追加_` のクエリが無い | `docs/使い方.md` の「Access を用意する」をやる |
 | Access での処理に失敗しました: … パラメーターが少なすぎます | クエリに書いた列名が CSV の見出しと違う | `T_明細` を開いて列名を確かめ、クエリを直す |
 | Access が読んだ行数 … が、CSV の行数 … と違います | CSV の一部を Access が読めていない | 結果は使わない。4GB に近い CSV があれば月ごとに分ける（`docs/使い方.md` の「四半期でも CSV が大きすぎるとき」）。無ければ管理者へ |
-| 列の指定が正しくありません | `LAST_COLUMN` か `RENAME_COLUMNS` に、列記号ではなく見出しの文字などを書いている | `src/constants.py` を `"BP"` のような列記号に直す |
-| 見出しが空の列があります | `LAST_COLUMN` までの間に、見出しの無い列がある | `RENAME_COLUMNS` でその列に名前を付ける |
-| RENAME_COLUMNS に書いた … 列が、どの Excel にもありません | 列記号が違うか、`LAST_COLUMN` より右の列を書いている | Excel を開いて列記号を確かめ、`src/constants.py` を直す |
+| 列の指定が正しくありません | `RENAME_COLUMNS` の左側に、列記号ではなく見出しの文字などを書いている | `src/constants.py` を `"BP"` のような列記号に直す |
+| 最後の列の見出し … がありません | その Excel だけ見出しの言い方が違うか、見出しの行が違う | Excel を開いて見出しを確かめ、`src/constants.py` の `LAST_COLUMN_NAMES` に書き足す |
+| 見出しが空の列があります | 最後の列までの間に、見出しの無い列がある | `RENAME_COLUMNS` でその列に名前を付ける |
+| RENAME_COLUMNS に書いた … 列が、どの Excel にもありません | 列記号が違うか、`LAST_COLUMN_NAMES` より右の列を書いている | Excel を開いて列記号を確かめ、`src/constants.py` を直す |
 | `ModuleNotFoundError: No module named 'comken'` | 共有サーバーの comken を読み込めない | 共有サーバーに繋がっているか確認する。繋がっているなら `実行.bat` の `PYTHON_LIBRARY` の場所が正しいかを管理者に確認する |
 
 ---

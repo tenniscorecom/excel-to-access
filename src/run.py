@@ -8,7 +8,6 @@ import logging
 from pathlib import Path
 
 from comken import config
-from comken.core.columns import column_number
 from comken.exceptions import ComkenError
 from comken.runtime import is_dry_run
 from comken.toolbox.access import AccessDatabase
@@ -16,7 +15,7 @@ from comken.toolbox.access import AccessDatabase
 from src.constants import (
     ACCESS_PATH,
     HEADER_ROW,
-    LAST_COLUMN,
+    LAST_COLUMN_NAMES,
     OUTPUT_FOLDER,
     RENAME_COLUMNS,
     SHEET_NAME,
@@ -36,9 +35,6 @@ ACCESS_FUNCTION = "ImportYear"
 
 def run() -> None:
     """INPUT_FOLDER の Excel を年度・四半期ごとの CSV にまとめ、Access で処理する。"""
-    # 「BP」のような列記号を、左から何番目の列かに直す（書き間違いなら、読み始める前に止まる）
-    column_count = column_number(LAST_COLUMN)
-
     # ── 1. 年度ごとに Excel を集める ──
     excels = {
         folder: _find_excels(folder) for folder in _find_year_folders(config.FILES.INPUT_FOLDER)
@@ -55,17 +51,16 @@ def run() -> None:
     years: dict[Path, list[Path]] = {}
     for input_folder, excel_paths in excels.items():
         year_folder = OUTPUT_FOLDER / input_folder.name
-        # 読む範囲を変えたとき、前の設定で作った CSV を使い回さないようフォルダを分ける
-        read_range = f"{SHEET_NAME}_{HEADER_ROW}行目_{LAST_COLUMN}列まで"
-        parts_folder = year_folder / "Excelごと" / read_range
+        # 読むシートや見出し行を変えたとき、前の設定で作った CSV を使い回さないようフォルダを分ける
+        parts_folder = year_folder / "Excelごと" / f"{SHEET_NAME}_{HEADER_ROW}行目"
         years[year_folder] = [
             parts_folder / path.relative_to(input_folder).with_suffix(f"{path.suffix}.csv")
             for path in excel_paths
         ]
         targets += zip(excel_paths, years[year_folder], strict=True)
-    convert_excels(targets, SHEET_NAME, HEADER_ROW, column_count)
+    convert_excels(targets, SHEET_NAME, HEADER_ROW, LAST_COLUMN_NAMES)
     # ── 3. 四半期ごとの CSV にまとめる ──
-    row_counts = merge_csvs(years, LAST_COLUMN, RENAME_COLUMNS)
+    row_counts = merge_csvs(years, RENAME_COLUMNS)
 
     # ── 4. Access で処理し、結果だけを Access に残す ──
     if ACCESS_PATH is None:

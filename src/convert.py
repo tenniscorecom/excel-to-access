@@ -25,11 +25,16 @@ CSV_ENCODING = "utf-8-sig"
 
 
 def convert_excels(
-    targets: Sequence[tuple[Path, Path]], sheet_name: str, header_row: int, column_count: int
+    targets: Sequence[tuple[Path, Path]],
+    sheet_name: str,
+    header_row: int,
+    last_names: Sequence[str],
 ) -> None:
     """（Excel, 出力する CSV）の組を変換する。読めない Excel があれば、残りを済ませてから止まる。"""
     # 前に移したあと変わっていない Excel を除く
-    waiting = [(excel, csv) for excel, csv in targets if not _is_converted(excel, csv)]
+    waiting = [
+        (excel, csv) for excel, csv in targets if not _is_converted(excel, csv, last_names[0])
+    ]
     logger.info(
         "CSV へ移す Excel: %d 件（変更が無い %d 件は飛ばす）",
         len(waiting),
@@ -40,7 +45,7 @@ def convert_excels(
     # WORKER_COUNT 本の Python を同時に動かし、手の空いたものから次の Excel を渡す
     with ProcessPoolExecutor(max_workers=WORKER_COUNT) as executor:
         jobs = {
-            executor.submit(_convert, excel, csv, sheet_name, header_row, column_count): excel
+            executor.submit(_convert, excel, csv, sheet_name, header_row, last_names): excel
             for excel, csv in waiting
         }
         # 終わったものから順に受け取り、失敗していないかを見る
@@ -63,25 +68,40 @@ def convert_excels(
         )
 
 
-def _is_converted(excel_path: Path, csv_path: Path) -> bool:
+def read_header(csv_path: Path) -> list[str]:
+    """CSV の見出しの行を返す。"""
+    with csv_path.open(encoding=CSV_ENCODING, newline="") as file:
+        return next(csv.reader(file))
+
+
+def _is_converted(excel_path: Path, csv_path: Path, last_name: str) -> bool:
     if not csv_path.exists():
+        return False
+    # 別の列で切った CSV は使わない（最後の列の見出しは、_convert で last_name にそろえてある）
+    if read_header(csv_path)[-1] != last_name:
         return False
     # _convert の最後に、CSV の更新日時を Excel とそろえてある。同じなら変わっていない
     return int(csv_path.stat().st_mtime) == int(excel_path.stat().st_mtime)
 
 
 def _convert(
-    excel_path: Path, csv_path: Path, sheet_name: str, header_row: int, column_count: int
+    excel_path: Path,
+    csv_path: Path,
+    sheet_name: str,
+    header_row: int,
+    last_names: Sequence[str],
 ) -> None:
     # 読んでいる間に Excel が差し替わっても気づけるよう、読む前の更新日時を控える
     modified_at = excel_path.stat().st_mtime
     # 見出しの付け替えは merge.py でする（付け替えを直しても Excel を読み直さずに済む）
-    rows = read_sheet(excel_path, sheet_name, header_row, column_count)
+    rows = read_sheet(excel_path, sheet_name, header_row, last_names)
     if not rows:
         raise ComkenError(f"シート「{sheet_name}」の {header_row} 行目より下が空です。")
 
     # 見出しのセル内改行は、Access の列名に使えない
     header = ["" if name is None else "".join(str(name).splitlines()) for name in rows[0]]
+    # 最後の列は Excel によって言い方が違うことがあるので、1 つ目の名前にそろえる
+    header[-1] = last_names[0]
     # どの行も同じ列数になるよう、一番長い行に合わせて空欄を足す
     width = max(map(len, rows))
     csv_path.parent.mkdir(parents=True, exist_ok=True)

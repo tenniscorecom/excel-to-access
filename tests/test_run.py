@@ -84,7 +84,7 @@ def project(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(run, "OUTPUT_FOLDER", tmp_path / "output")
     monkeypatch.setattr(run, "ACCESS_PATH", tmp_path / "結果.accdb")
-    monkeypatch.setattr(run, "LAST_COLUMN", "C")
+    monkeypatch.setattr(run, "LAST_COLUMN_NAMES", ["金額", "金額（税込）"])
     monkeypatch.setattr(run, "RENAME_COLUMNS", {"A": "受付番号"})
     monkeypatch.setattr(run, "config", Config(tmp_path / "config.ini"))
     monkeypatch.setattr(run, "AccessDatabase", _FakeAccess)
@@ -111,52 +111,47 @@ class TestRun:
         ]
         assert _FakeAccess.calls == [("ImportYear", "2025年度")]
 
-    def test_ignores_everything_right_of_last_column(self, project, caplog):
-        """見出しの文字が違っても C 列で切り、右に貼った数式と、数式だけの行は読まない。"""
+    def test_reads_to_last_column_even_if_columns_were_added(self, project, caplog):
+        """途中に列が増えた Excel も最後の列まで読み、右に貼った数式と、数式だけの行は読まない。"""
         folder = project / "input/2025年度"
         _make_excel(folder / "a.xlsx", [["1", DAY, 100, "=1+1", "x"], [None, None, None, "=1+1"]])
         _make_excel(
-            folder / "b.xlsx", [["2", DAY, 200, "=1+1"]], ["番号", "受付日", "金額（税込）", "関数"]
+            folder / "b.xlsx",
+            [["2", DAY, "増", 200, "=1+1"]],
+            ["番号", "受付日", "追加", "金額\n（税込） ", "関数"],
         )
 
         run.run()
 
         (rows,) = _read_year(project / "output/2025年度")
+        day = ("受付日", "2025-04-01 00:00:00")
         assert [list(row.items()) for row in rows] == [
-            [
-                ("受付番号", "1"),
-                ("受付日", "2025-04-01 00:00:00"),
-                ("金額", "100"),
-                ("金額（税込）", ""),
-            ],
-            [
-                ("受付番号", "2"),
-                ("受付日", "2025-04-01 00:00:00"),
-                ("金額", ""),
-                ("金額（税込）", "200"),
-            ],
+            [("受付番号", "1"), day, ("金額", "100"), ("追加", "")],
+            [("受付番号", "2"), day, ("金額", "200"), ("追加", "増")],
         ]
-        # 列のずれかもしれないので、最後の列の見出しが違うことを知らせる
-        assert "C 列の元の見出しが、Excel によって違います" in caplog.text
+        # 列記号で書く付け替えがずれるかもしれないので、列が増えたことを知らせる
+        assert "C 列まで 1 件（a.xlsx など）、D 列まで 1 件（b.xlsx など）" in caplog.text
+
+    def test_excel_without_last_column_stops(self, project):
+        """最後の列が分からない Excel は、右の数式まで混ぜずに名前を出して止まる。"""
+        folder = project / "input/2025年度"
+        _make_excel(folder / "a.xlsx", [["1", DAY, 100]])
+        _make_excel(folder / "b.xlsx", [["2", DAY, 200]], ["番号", "受付日", "合計"])
+
+        with pytest.raises(ComkenError, match=r"b\.xlsx: 最後の列の見出し.*LAST_COLUMN_NAMES"):
+            run.run()
+
+        assert _read_year(project / "output/2025年度") == []
 
     def test_changing_last_column_reads_again(self, project, monkeypatch):
         _make_excel(project / "input/2025年度/a.xlsx", [["1", DAY, 100]])
         run.run()
 
-        monkeypatch.setattr(run, "LAST_COLUMN", "B")
+        monkeypatch.setattr(run, "LAST_COLUMN_NAMES", ["受付日"])
         run.run()
 
         (rows,) = _read_year(project / "output/2025年度")
         assert list(rows[0]) == ["受付番号", "受付日"]
-
-    def test_header_text_in_last_column_stops_before_reading(self, project, monkeypatch):
-        _make_excel(project / "input/2025年度/a.xlsx", [["1", DAY, 100]])
-        monkeypatch.setattr(run, "LAST_COLUMN", "金額")
-
-        with pytest.raises(ComkenError, match="列記号"):
-            run.run()
-
-        assert not (project / "output").exists()
 
     def test_second_run_reads_only_changed_excel(self, project, monkeypatch):
         """変わった Excel だけ読み直し、消えた Excel の行は残さない。"""
@@ -252,10 +247,9 @@ class TestRun:
 def _merge(
     csv_paths: list[Path],
     year_folder: Path,
-    last_column: str = "A",
     renames: dict[str, str] | None = None,
 ) -> int:
-    return merge.merge_csvs({year_folder: csv_paths}, last_column, renames or {})[year_folder]
+    return merge.merge_csvs({year_folder: csv_paths}, renames or {})[year_folder]
 
 
 class TestMergeCsvs:
@@ -327,7 +321,7 @@ class TestMergeCsvs:
             tmp_path / "b.csv", "受付日,備考,コメント,最後\r\n2025-04-02,い,ろ,は\r\n"
         )
 
-        _merge([first, other], year_folder, "A", {"B": "受付備考", "C": "完了備考"})
+        _merge([first, other], year_folder, {"B": "受付備考", "C": "完了備考"})
 
         assert _read_year(year_folder)[0] == [
             {
@@ -356,7 +350,7 @@ class TestMergeCsvs:
         year_folder.mkdir()
         source = self._make_csv(tmp_path / "a.csv", "番号,\r\n1,x\r\n")
 
-        _merge([source], year_folder, "B", {"B": "メモ"})
+        _merge([source], year_folder, {"B": "メモ"})
 
         assert _read_year(year_folder)[0] == [{"番号": "1", "メモ": "x"}]
 
@@ -371,7 +365,7 @@ class TestMergeCsvs:
         source = self._make_csv(tmp_path / "a.csv", "受付日,備考,\r\n2025-04-01,x,y\r\n")
 
         with pytest.raises(ComkenError, match=message):
-            _merge([source], tmp_path, "C", renames)
+            _merge([source], tmp_path, renames)
 
     def test_schema_uses_memo_only_for_long_columns(self, tmp_path):
         """255 文字を超える列だけ長いテキストにする（短いテキストだと後ろが切れる）。"""

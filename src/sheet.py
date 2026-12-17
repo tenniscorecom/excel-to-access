@@ -5,6 +5,8 @@ openpyxl の普通の読み方は、値と数式で同じシートを 2 回読�
 残りの日付・真偽値・エラー値などは openpyxl の読み取りをそのまま使うので、値は変わらない。
 """
 
+import unicodedata
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 from xml.etree.ElementTree import Element, iterparse
@@ -21,6 +23,9 @@ from openpyxl.xml.constants import SHARED_STRINGS, SHEET_MAIN_NS
 _ROW, _VALUE, _FORMULA, _STRING, _RUN, _TEXT = (
     f"{{{SHEET_MAIN_NS}}}{name}" for name in ("row", "v", "f", "si", "r", "t")
 )
+
+# Excel の 1 シートに置ける列数。見出しの行だけは、最後の列を探すために右端まで読む
+EXCEL_MAX_COLUMNS = 16384
 
 
 class UncalculatedError(Exception):
@@ -42,14 +47,14 @@ class _BookReader(ExcelReader):
 
 
 def read_sheet(
-    path: Path, sheet_name: str, header_row: int, column_count: int
+    path: Path, sheet_name: str, header_row: int, last_names: Sequence[str]
 ) -> list[list[object]]:
-    """``header_row`` 行目から下の、左から ``column_count`` 列の値を返す。
+    """``header_row`` 行目から下を、見出しが ``last_names`` のどれかの列まで読んで返す。
 
     その範囲が空の行は除く。行の長さはそろっていない。
     """
     try:
-        return _read_values(path, sheet_name, header_row, column_count)
+        return _read_values(path, sheet_name, header_row, last_names)
     except (BadZipFile, InvalidFileException) as error:
         raise ComkenError(
             "Excel のファイルとして開けません。Excel で開けるか確かめてください。"
@@ -58,17 +63,35 @@ def read_sheet(
         # Excel を動かして計算させる（遅いが、こうしないと値が分からない）
         with Excel(path, read_only=True) as book:
             computed_rows = book._computed._read_computed_rows(sheet_name, header_row)
-        rows = [list(row[:column_count]) for row in computed_rows]
-        return [row for row in rows if _has_value(row)]
+        rows = [row for row in computed_rows if _has_value(row)]
+        column_count = _count_columns(rows[0] if rows else (), last_names)
+        return [list(row[:column_count]) for row in rows if _has_value(row[:column_count])]
 
 
-def _has_value(row: list[object]) -> bool:
+def _count_columns(header: Sequence[object], last_names: Sequence[str]) -> int:
+    """見出しの行から最後の列を探し、左から何列を読むかを返す。"""
+    wanted = {_normalize(name) for name in last_names}
+    for number, name in enumerate(header, start=1):
+        if name is not None and _normalize(str(name)) in wanted:
+            return number
+    raise ComkenError(
+        f"最後の列の見出し {list(last_names)} がありません。この Excel での見出しを、"
+        "src/constants.py の LAST_COLUMN_NAMES に書き足してください。"
+    )
+
+
+def _normalize(name: str) -> str:
+    # 見た目が同じ見出しを同じとみなすため、空白と改行を除き、全角と半角をそろえる
+    return "".join(unicodedata.normalize("NFKC", name).split())
+
+
+def _has_value(row: Sequence[object]) -> bool:
     # 右の数式だけが下まで貼ってある行は、読む範囲が空なので、明細とみなさない
     return any(value is not None and value != "" for value in row)
 
 
 def _read_values(
-    path: Path, sheet_name: str, header_row: int, column_count: int
+    path: Path, sheet_name: str, header_row: int, last_names: Sequence[str]
 ) -> list[list[object]]:
     # Excel のファイルの中身は、XML が入った ZIP。openpyxl に開いてもらい、
     # シート 1 枚の XML だけを自分で読む
@@ -88,8 +111,9 @@ def _read_values(
                 date_formats=book._date_formats,
                 timedelta_formats=book._timedelta_formats,
             )
-            rows = []
+            rows: list[list[object]] = []
             row_number = 0
+            column_count = EXCEL_MAX_COLUMNS
             for _, element in iterparse(source):
                 if element.tag != _ROW:
                     continue
@@ -97,6 +121,10 @@ def _read_values(
                 row_number = int(element.get("r", row_number + 1))
                 if row_number >= header_row:
                     row = _read_row(element, parser, column_count)
+                    # 最初の行が見出し。どこまで読むかは Excel ごとにここで決まる
+                    if not rows and _has_value(row):
+                        column_count = _count_columns(row, last_names)
+                        row = row[:column_count]
                     if _has_value(row):
                         rows.append(row)
                 # 読み終えた行はすぐに捨てて、メモリを使い過ぎないようにする
