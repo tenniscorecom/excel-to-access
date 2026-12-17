@@ -5,15 +5,15 @@
 （途中で止まっても、もう一度動かせば続きから始まる）。
 """
 
+import csv
 import logging
 import os
 from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
-from comken.core.table import Table
+from comken.core.files import atomic_write
 from comken.exceptions import ComkenError
-from comken.toolbox.csv import CSV
 from comken.toolbox.excel import Excel
 
 logger = logging.getLogger(__name__)
@@ -67,15 +67,23 @@ def _is_converted(excel_path: Path, csv_path: Path) -> bool:
 def _convert(excel_path: Path, csv_path: Path, sheet_name: str, header_row: int) -> None:
     modified_at = excel_path.stat().st_mtime
     with Excel(excel_path, read_only=True) as book:
-        table = book.read(sheet_name, header_row=header_row)
-    if not table.columns:
+        # Excel.read は、空の見出しや同じ見出しがあると止まる。ここでは見出しを変えずに写し、
+        # 名前の付け替えと切り落としは merge.py でする（設定を変えても Excel を読み直さずに済む）
+        book._ensure_sheet_exists(sheet_name)
+        rows = book._computed._read_computed_rows(sheet_name, header_row)
+    if not rows:
         raise ComkenError(f"シート「{sheet_name}」の {header_row} 行目より下が空です。")
 
     # 見出しのセル内改行は、Access の列名に使えない
-    names = {column: "".join(str(column).splitlines()) for column in table.columns}
-    rows = [{names[column]: value for column, value in row.items()} for row in table]
+    header = ["" if name is None else "".join(str(name).splitlines()) for name in rows[0]]
+    width = max(map(len, rows))
     csv_path.parent.mkdir(parents=True, exist_ok=True)
-    with CSV(csv_path, encoding=CSV_ENCODING) as csv_file:
-        csv_file.replace(Table(list(names.values()), rows))
+    with (
+        atomic_write(csv_path) as temp_path,
+        temp_path.open("w", encoding=CSV_ENCODING, newline="") as file,
+    ):
+        writer = csv.writer(file)
+        for row in [header, *rows[1:]]:
+            writer.writerow([*row, *[""] * (width - len(row))])
     # 次に動かしたとき「この Excel は変わっていない」と分かるよう、更新日時をそろえる
     os.utime(csv_path, (modified_at, modified_at))

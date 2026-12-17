@@ -41,7 +41,13 @@ def run() -> None:
         for path in excel_paths
     ]
     convert_excels(targets, sheet_name, header_row)
-    row_count = merge_csvs([csv_path for _, csv_path in targets], year_folder, date_column)
+    row_count = merge_csvs(
+        [csv_path for _, csv_path in targets],
+        year_folder,
+        date_column,
+        str(config.EXCEL.LAST_COLUMN),
+        config.EXCEL.RENAME_COLUMNS,
+    )
 
     if not config.FILES.ACCESS_PATH:
         logger.info("ACCESS_PATH が空なので、CSV を作るところまでで終わります")
