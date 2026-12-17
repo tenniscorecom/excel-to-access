@@ -25,7 +25,6 @@ def run() -> None:
     input_folder = config.FILES.INPUT_FOLDER
     sheet_name = str(config.EXCEL.SHEET_NAME)
     header_row = config.EXCEL.HEADER_ROW
-    date_column = str(config.EXCEL.DATE_COLUMN)
 
     excel_paths = _find_excels(input_folder)
     logger.info("%s の Excel: %d 件", input_folder.name, len(excel_paths))
@@ -44,7 +43,6 @@ def run() -> None:
     row_count = merge_csvs(
         [csv_path for _, csv_path in targets],
         year_folder,
-        date_column,
         str(config.EXCEL.LAST_COLUMN),
         config.EXCEL.RENAME_COLUMNS,
     )

@@ -5,11 +5,10 @@ import logging
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack
-from functools import lru_cache
 from pathlib import Path
 
 from comken.core.columns import column_number
-from comken.core.dates import parse_cell_date
+from comken.core.dates import date_in_name
 from comken.core.files import atomic_write, delete_files
 from comken.exceptions import ComkenError
 from openpyxl.utils import get_column_letter
@@ -21,7 +20,7 @@ logger = logging.getLogger(__name__)
 # CSV 1 つに入れる月数。Access のテキスト読み込みは、4GB を超えた分の行をエラーも出さずに捨てる。
 # 四半期でも大きすぎるときは 1（月ごと）にする
 MONTHS_PER_CSV = 3
-# 日付が空・日付として読めない行の行き先。捨てると件数が合わなくなるので残す
+# ファイル名に日付が無い Excel の行き先。捨てると件数が合わなくなるので残す
 NO_DATE_NAME = "日付なし"
 # Access の短いテキストに入る文字数と、1 つの表に置ける列数
 ACCESS_TEXT_LENGTH = 255
@@ -31,12 +30,12 @@ ACCESS_MAX_COLUMNS = 255
 def merge_csvs(
     csv_paths: Sequence[Path],
     year_folder: Path,
-    date_column: str,
     last_column: str,
     rename_texts: Sequence[str],
 ) -> int:
     """四半期の CSV（``2025年04-06月.csv`` など）を作り、全部の行数を返す。
 
+    どの四半期に入れるかは、Excel のファイル名の日付で決める。
     ``last_column`` より右の列は捨てる。``rename_texts`` は ``BK: 備考 → 備考（完了）`` の形。
     """
     headers = _name_columns(csv_paths, last_column, _parse_renames(rename_texts))
@@ -50,51 +49,46 @@ def merge_csvs(
         raise ComkenError(
             f"列が {len(columns)} 個あります。Access で扱えるのは {ACCESS_MAX_COLUMNS} 列までです。"
         )
-    if date_column not in columns:
-        raise ComkenError(
-            f"日付の列「{date_column}」がありません。ある列: {columns}\n"
-            "対処: config.ini の DATE_COLUMN を、Excel の見出しと同じ文字にしてください。"
-        )
 
     # 前回だけあった期間の古い CSV まで Access が読まないよう、先に消す
     delete_files(year_folder.glob("*.csv"))
-    date_index = columns.index(date_column)
     writers = {}
     row_counts: Counter[str] = Counter()
     long_columns: set[str] = set()
     with ExitStack() as stack:
-        for row in _iter_rows(headers, columns):
-            # 時刻を落として渡すと、同じ日の行は覚えた結果で済む（何百万行あるので効く）
-            period = _period_name(row[date_index].split(" ")[0])
-            if period not in writers:
-                temp_path = stack.enter_context(atomic_write(year_folder / f"{period}.csv"))
-                file = stack.enter_context(temp_path.open("w", encoding=CSV_ENCODING, newline=""))
-                writers[period] = csv.writer(file)
-                writers[period].writerow(columns)
-            writers[period].writerow(row)
-            row_counts[period] += 1
-            if max(map(len, row)) > ACCESS_TEXT_LENGTH:
-                long_columns.update(_long_columns(columns, row))
+        for path, names in headers.items():
+            period = _period_name(path)
+            for row in _iter_rows(path, names, columns):
+                if period not in writers:
+                    temp_path = stack.enter_context(atomic_write(year_folder / f"{period}.csv"))
+                    file = stack.enter_context(
+                        temp_path.open("w", encoding=CSV_ENCODING, newline="")
+                    )
+                    writers[period] = csv.writer(file)
+                    writers[period].writerow(columns)
+                writers[period].writerow(row)
+                row_counts[period] += 1
+                if max(map(len, row)) > ACCESS_TEXT_LENGTH:
+                    long_columns.update(_long_columns(columns, row))
 
-    names = [f"{period}.csv" for period in row_counts]
-    _write_schema(year_folder / "schema.ini", names, columns, long_columns)
+    csv_names = [f"{period}.csv" for period in row_counts]
+    _write_schema(year_folder / "schema.ini", csv_names, columns, long_columns)
     for period, row_count in sorted(row_counts.items()):
         size_mb = (year_folder / f"{period}.csv").stat().st_size // (1024 * 1024)
         logger.info("%s.csv: %d 行（%d MB）", period, row_count, size_mb)
-    if row_counts[NO_DATE_NAME]:
+    no_date_names = [path.stem for path in headers if _period_name(path) == NO_DATE_NAME]
+    if no_date_names:
         logger.warning(
-            "「%s」が日付として読めない行が %d 行あり、%s.csv に入れました",
-            date_column,
-            row_counts[NO_DATE_NAME],
+            "ファイル名に日付が無い Excel が %d 件あり、%s.csv に入れました: %s",
+            len(no_date_names),
             NO_DATE_NAME,
+            no_date_names,
         )
     return row_counts.total()
 
 
-# 何百万行でも日付の種類は年度で 366 ほどなので、一度読んだ日付は覚えておく
-@lru_cache(maxsize=10_000)
-def _period_name(date_text: str) -> str:
-    date = parse_cell_date(date_text)
+def _period_name(csv_path: Path) -> str:
+    date = date_in_name(csv_path.name)
     if date is None:
         return NO_DATE_NAME
     first_month = date.month - (date.month - 1) % MONTHS_PER_CSV
@@ -192,18 +186,17 @@ def _collect_columns(headers: dict[Path, list[str]]) -> list[str]:
     return list(excel_names)
 
 
-def _iter_rows(headers: dict[Path, list[str]], columns: list[str]) -> Iterator[list[str]]:
-    for path, names in headers.items():
-        # 列の並びや数が違う Excel もあるので、見出しの名前で合わせる
-        order = [names.index(column) if column in names else None for column in columns]
-        with path.open(encoding=CSV_ENCODING, newline="") as file:
-            reader = csv.reader(file)
-            next(reader)
-            for row in reader:
-                kept = ["" if index is None else row[index] for index in order]
-                # 切り落とした列にしか値が無い行は、明細ではないので除く
-                if any(kept):
-                    yield kept
+def _iter_rows(path: Path, names: list[str], columns: list[str]) -> Iterator[list[str]]:
+    # 列の並びや数が違う Excel もあるので、見出しの名前で合わせる
+    order = [names.index(column) if column in names else None for column in columns]
+    with path.open(encoding=CSV_ENCODING, newline="") as file:
+        reader = csv.reader(file)
+        next(reader)
+        for row in reader:
+            kept = ["" if index is None else row[index] for index in order]
+            # 切り落とした列にしか値が無い行は、明細ではないので除く
+            if any(kept):
+                yield kept
 
 
 def _long_columns(columns: list[str], row: list[str]) -> list[str]:
