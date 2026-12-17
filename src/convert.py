@@ -24,7 +24,9 @@ PROGRESS_INTERVAL = 20
 CSV_ENCODING = "utf-8-sig"
 
 
-def convert_excels(targets: Sequence[tuple[Path, Path]], sheet_name: str, header_row: int) -> None:
+def convert_excels(
+    targets: Sequence[tuple[Path, Path]], sheet_name: str, header_row: int, column_count: int
+) -> None:
     """（Excel, 出力する CSV）の組を変換する。読めない Excel があれば、残りを済ませてから止まる。"""
     # 前に移したあと変わっていない Excel を除く
     waiting = [(excel, csv) for excel, csv in targets if not _is_converted(excel, csv)]
@@ -38,7 +40,7 @@ def convert_excels(targets: Sequence[tuple[Path, Path]], sheet_name: str, header
     # WORKER_COUNT 本の Python を同時に動かし、手の空いたものから次の Excel を渡す
     with ProcessPoolExecutor(max_workers=WORKER_COUNT) as executor:
         jobs = {
-            executor.submit(_convert, excel, csv, sheet_name, header_row): excel
+            executor.submit(_convert, excel, csv, sheet_name, header_row, column_count): excel
             for excel, csv in waiting
         }
         # 終わったものから順に受け取り、失敗していないかを見る
@@ -68,11 +70,13 @@ def _is_converted(excel_path: Path, csv_path: Path) -> bool:
     return int(csv_path.stat().st_mtime) == int(excel_path.stat().st_mtime)
 
 
-def _convert(excel_path: Path, csv_path: Path, sheet_name: str, header_row: int) -> None:
+def _convert(
+    excel_path: Path, csv_path: Path, sheet_name: str, header_row: int, column_count: int
+) -> None:
     # 読んでいる間に Excel が差し替わっても気づけるよう、読む前の更新日時を控える
     modified_at = excel_path.stat().st_mtime
-    # 見出しの付け替えと切り落としは merge.py でする（設定を変えても Excel を読み直さずに済む）
-    rows = read_sheet(excel_path, sheet_name, header_row)
+    # 見出しの付け替えは merge.py でする（付け替えを直しても Excel を読み直さずに済む）
+    rows = read_sheet(excel_path, sheet_name, header_row, column_count)
     if not rows:
         raise ComkenError(f"シート「{sheet_name}」の {header_row} 行目より下が空です。")
 

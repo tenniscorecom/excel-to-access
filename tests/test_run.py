@@ -13,7 +13,7 @@ from openpyxl import Workbook
 
 from src import merge, run
 
-# 右端の 2 列は切り落とす列（見出しが空・重複）
+# 右端の 2 列は読まない列（見出しが空・重複）
 HEADERS = ["番号", "受付日", "金額", None, "金額"]
 DAY = datetime.datetime(2025, 4, 1)  # noqa: DTZ001  # Excel の日時はタイムゾーンを持たない
 
@@ -84,7 +84,7 @@ def project(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(run, "OUTPUT_FOLDER", tmp_path / "output")
     monkeypatch.setattr(run, "ACCESS_PATH", tmp_path / "結果.accdb")
-    monkeypatch.setattr(run, "LAST_COLUMN", "金額")
+    monkeypatch.setattr(run, "LAST_COLUMN", "C")
     monkeypatch.setattr(run, "RENAME_COLUMNS", {"A": "受付番号"})
     monkeypatch.setattr(run, "config", Config(tmp_path / "config.ini"))
     monkeypatch.setattr(run, "AccessDatabase", _FakeAccess)
@@ -110,6 +110,53 @@ class TestRun:
             ["002", "2025-04-01 00:00:00", "-5"],
         ]
         assert _FakeAccess.calls == [("ImportYear", "2025年度")]
+
+    def test_ignores_everything_right_of_last_column(self, project, caplog):
+        """見出しの文字が違っても C 列で切り、右に貼った数式と、数式だけの行は読まない。"""
+        folder = project / "input/2025年度"
+        _make_excel(folder / "a.xlsx", [["1", DAY, 100, "=1+1", "x"], [None, None, None, "=1+1"]])
+        _make_excel(
+            folder / "b.xlsx", [["2", DAY, 200, "=1+1"]], ["番号", "受付日", "金額（税込）", "関数"]
+        )
+
+        run.run()
+
+        (rows,) = _read_year(project / "output/2025年度")
+        assert [list(row.items()) for row in rows] == [
+            [
+                ("受付番号", "1"),
+                ("受付日", "2025-04-01 00:00:00"),
+                ("金額", "100"),
+                ("金額（税込）", ""),
+            ],
+            [
+                ("受付番号", "2"),
+                ("受付日", "2025-04-01 00:00:00"),
+                ("金額", ""),
+                ("金額（税込）", "200"),
+            ],
+        ]
+        # 列のずれかもしれないので、最後の列の見出しが違うことを知らせる
+        assert "C 列の元の見出しが、Excel によって違います" in caplog.text
+
+    def test_changing_last_column_reads_again(self, project, monkeypatch):
+        _make_excel(project / "input/2025年度/a.xlsx", [["1", DAY, 100]])
+        run.run()
+
+        monkeypatch.setattr(run, "LAST_COLUMN", "B")
+        run.run()
+
+        (rows,) = _read_year(project / "output/2025年度")
+        assert list(rows[0]) == ["受付番号", "受付日"]
+
+    def test_header_text_in_last_column_stops_before_reading(self, project, monkeypatch):
+        _make_excel(project / "input/2025年度/a.xlsx", [["1", DAY, 100]])
+        monkeypatch.setattr(run, "LAST_COLUMN", "金額")
+
+        with pytest.raises(ComkenError, match="列記号"):
+            run.run()
+
+        assert not (project / "output").exists()
 
     def test_second_run_reads_only_changed_excel(self, project, monkeypatch):
         """変わった Excel だけ読み直し、消えた Excel の行は残さない。"""
@@ -205,7 +252,7 @@ class TestRun:
 def _merge(
     csv_paths: list[Path],
     year_folder: Path,
-    last_column: str = "",
+    last_column: str = "A",
     renames: dict[str, str] | None = None,
 ) -> int:
     return merge.merge_csvs({year_folder: csv_paths}, last_column, renames or {})[year_folder]
@@ -266,21 +313,21 @@ class TestMergeCsvs:
         assert "列「備考」があるのは 3 件中 1 件" in caplog.text
         assert "列「番号」" not in caplog.text
 
-    def test_renames_by_column_letter_and_cuts_right_side(self, tmp_path, caplog):
-        """列記号で付け替え、残りの同じ見出しは番号を付け、最後の列より右は捨てる。"""
+    def test_renames_by_column_letter(self, tmp_path, caplog):
+        """列記号で付け替え、残りの同じ見出しは番号を付ける。"""
         caplog.set_level("INFO")
         year_folder = tmp_path / "2025年度"
         year_folder.mkdir()
         first = self._make_csv(
             tmp_path / "a.csv",
-            "受付日,備考,備考,備考,最後,,備考\r\n2025-04-01,い,ろ,は,に,ほ,へ\r\n,,,,,,欄外\r\n",
+            "受付日,備考,備考,備考,備考,最後\r\n2025-04-01,い,ろ,は,に,ほ\r\n",
         )
         # C 列の元の見出しが違う Excel も同じ名前にし、列のずれに気づけるよう警告する
         other = self._make_csv(
-            tmp_path / "b.csv", "受付日,備考,コメント,最後,メモ\r\n2025-04-02,い,ろ,は,に\r\n"
+            tmp_path / "b.csv", "受付日,備考,コメント,最後\r\n2025-04-02,い,ろ,は\r\n"
         )
 
-        _merge([first, other], year_folder, "最後", {"B": "受付備考", "C": "完了備考"})
+        _merge([first, other], year_folder, "A", {"B": "受付備考", "C": "完了備考"})
 
         assert _read_year(year_folder)[0] == [
             {
@@ -288,13 +335,15 @@ class TestMergeCsvs:
                 "受付備考": "い",
                 "完了備考": "ろ",
                 "備考": "は",
-                "最後": "に",
+                "備考_2": "に",
+                "最後": "ほ",
             },
             {
                 "受付日": "2025-04-02",
                 "受付備考": "い",
                 "完了備考": "ろ",
                 "備考": "",
+                "備考_2": "",
                 "最後": "は",
             },
         ]
@@ -307,26 +356,22 @@ class TestMergeCsvs:
         year_folder.mkdir()
         source = self._make_csv(tmp_path / "a.csv", "番号,\r\n1,x\r\n")
 
-        _merge([source], year_folder, "", {"B": "メモ"})
+        _merge([source], year_folder, "B", {"B": "メモ"})
 
         assert _read_year(year_folder)[0] == [{"番号": "1", "メモ": "x"}]
 
     @pytest.mark.parametrize(
-        ("last_column", "renames", "message"),
+        ("renames", "message"),
         [
-            ("無い列", {}, "LAST_COLUMN"),
-            ("", {}, "見出しが空の列があります.*\n.*C 列"),
-            ("備考", {"C": "x"}, "C 列が、どの Excel にもありません"),
+            ({}, "見出しが空の列があります.*\n.*C 列"),
+            ({"C": "y", "D": "x"}, "D 列が、どの Excel にもありません"),
         ],
     )
-    def test_wrong_column_settings_stop(self, tmp_path, last_column, renames, message):
-        text = "受付日,備考,\r\n2025-04-01,x,y\r\n"
-        if last_column == "無い列":
-            text = "受付日,備考\r\n2025-04-01,x\r\n"
-        source = self._make_csv(tmp_path / "a.csv", text)
+    def test_wrong_column_settings_stop(self, tmp_path, renames, message):
+        source = self._make_csv(tmp_path / "a.csv", "受付日,備考,\r\n2025-04-01,x,y\r\n")
 
         with pytest.raises(ComkenError, match=message):
-            _merge([source], tmp_path, last_column, renames)
+            _merge([source], tmp_path, "C", renames)
 
     def test_schema_uses_memo_only_for_long_columns(self, tmp_path):
         """255 文字を超える列だけ長いテキストにする（短いテキストだと後ろが切れる）。"""

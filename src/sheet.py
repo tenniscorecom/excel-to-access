@@ -41,10 +41,15 @@ class _BookReader(ExcelReader):
                     element.clear()
 
 
-def read_sheet(path: Path, sheet_name: str, header_row: int) -> list[list[object]]:
-    """``header_row`` 行目から下の値を返す。空の行は除く。行の長さはそろっていない。"""
+def read_sheet(
+    path: Path, sheet_name: str, header_row: int, column_count: int
+) -> list[list[object]]:
+    """``header_row`` 行目から下の、左から ``column_count`` 列の値を返す。
+
+    その範囲が空の行は除く。行の長さはそろっていない。
+    """
     try:
-        return _read_values(path, sheet_name, header_row)
+        return _read_values(path, sheet_name, header_row, column_count)
     except (BadZipFile, InvalidFileException) as error:
         raise ComkenError(
             "Excel のファイルとして開けません。Excel で開けるか確かめてください。"
@@ -52,10 +57,19 @@ def read_sheet(path: Path, sheet_name: str, header_row: int) -> list[list[object
     except UncalculatedError:
         # Excel を動かして計算させる（遅いが、こうしないと値が分からない）
         with Excel(path, read_only=True) as book:
-            return [list(row) for row in book._computed._read_computed_rows(sheet_name, header_row)]
+            computed_rows = book._computed._read_computed_rows(sheet_name, header_row)
+        rows = [list(row[:column_count]) for row in computed_rows]
+        return [row for row in rows if _has_value(row)]
 
 
-def _read_values(path: Path, sheet_name: str, header_row: int) -> list[list[object]]:
+def _has_value(row: list[object]) -> bool:
+    # 右の数式だけが下まで貼ってある行は、読む範囲が空なので、明細とみなさない
+    return any(value is not None and value != "" for value in row)
+
+
+def _read_values(
+    path: Path, sheet_name: str, header_row: int, column_count: int
+) -> list[list[object]]:
     # Excel のファイルの中身は、XML が入った ZIP。openpyxl に開いてもらい、
     # シート 1 枚の XML だけを自分で読む
     reader = _BookReader(path, read_only=True, data_only=True)
@@ -82,15 +96,15 @@ def _read_values(path: Path, sheet_name: str, header_row: int) -> list[list[obje
                 # 行番号が書いていないファイルもあるので、そのときは前の行の次とみなす
                 row_number = int(element.get("r", row_number + 1))
                 if row_number >= header_row:
-                    row = _read_row(element, parser)
-                    if any(value is not None and value != "" for value in row):
+                    row = _read_row(element, parser, column_count)
+                    if _has_value(row):
                         rows.append(row)
                 # 読み終えた行はすぐに捨てて、メモリを使い過ぎないようにする
                 element.clear()
             return rows
 
 
-def _read_row(element: Element, parser: WorkSheetParser) -> list[object]:
+def _read_row(element: Element, parser: WorkSheetParser, column_count: int) -> list[object]:
     row: list[object] = []
     strings = parser.shared_strings
     date_formats = parser.date_formats
@@ -99,8 +113,13 @@ def _read_row(element: Element, parser: WorkSheetParser) -> list[object]:
         reference = cell.get("r")
         if reference is not None:
             blank_count = column_number(reference.rstrip("0123456789")) - 1 - len(row)
-            if blank_count:
-                row.extend([None] * blank_count)
+        else:
+            blank_count = 0
+        # 読む範囲より右へ出たら、この行は終わり（右の数式が計算されていなくても困らない）
+        if len(row) + blank_count >= column_count:
+            break
+        if blank_count:
+            row.extend([None] * blank_count)
 
         # kind はセルの種類（s: 文字の一覧の番号、n: 数値）。値は最後の <v> に入っている
         kind = cell.get("t", "n")
