@@ -70,9 +70,9 @@ def read_sheet(
 
 def _count_columns(header: Sequence[object], last_names: Sequence[str]) -> int:
     """見出しの行から最後の列を探し、左から何列を読むかを返す。"""
-    wanted = {_normalize(name) for name in last_names}
+    wanted = {normalize_name(name) for name in last_names}
     for number, name in enumerate(header, start=1):
-        if name is not None and _normalize(str(name)) in wanted:
+        if name is not None and normalize_name(str(name)) in wanted:
             return number
     raise ComkenError(
         f"最後の列の見出し {list(last_names)} がありません。この Excel での見出しを、"
@@ -80,7 +80,7 @@ def _count_columns(header: Sequence[object], last_names: Sequence[str]) -> int:
     )
 
 
-def _normalize(name: str) -> str:
+def normalize_name(name: str) -> str:
     # 見た目が同じ見出しを同じとみなすため、空白と改行を除き、全角と半角をそろえる
     return "".join(unicodedata.normalize("NFKC", name).split())
 
