@@ -199,18 +199,25 @@ class TestMergeCsvs:
         with pytest.raises(ComkenError, match="DATE_COLUMN"):
             merge.merge_csvs([source], tmp_path, "受付日時")
 
-    def test_reorders_columns_and_rejects_different_columns(self, tmp_path):
+    def test_adds_different_columns_to_the_right(self, tmp_path, caplog):
+        """見出しの並び・過不足が Excel ごとに違っても、名前で合わせて全部の列を残す。"""
         year_folder = tmp_path / "2025年度"
         year_folder.mkdir()
-        first = self._make_csv(tmp_path / "a.csv", "番号,受付日\r\n1,2025-04-01\r\n")
-        swapped = self._make_csv(tmp_path / "b.csv", "受付日,番号\r\n2025-04-02,2\r\n")
-        added = self._make_csv(tmp_path / "c.csv", "番号,受付日,備考\r\n3,2025-04-03,x\r\n")
+        first = self._make_csv(tmp_path / "a.csv", "番号,受付日,金額\r\n1,2025-04-01,100\r\n")
+        added = self._make_csv(tmp_path / "b.csv", "備考,受付日,番号\r\nx,2025-04-02,2\r\n")
+        # 別の四半期の CSV も同じ列にする（Access のクエリが途中で止まらないように）
+        other = self._make_csv(tmp_path / "c.csv", "番号,受付日\r\n3,2025-07-01\r\n")
 
-        merge.merge_csvs([first, swapped], year_folder, "受付日")
-        assert _read_year(year_folder)[0][1] == {"番号": "2", "受付日": "2025-04-02"}
+        merge.merge_csvs([first, added, other], year_folder, "受付日")
 
-        with pytest.raises(ComkenError, match="備考"):
-            merge.merge_csvs([first, added], year_folder, "受付日")
+        rows = [list(row.items()) for table in _read_year(year_folder) for row in table]
+        assert rows == [
+            [("番号", "1"), ("受付日", "2025-04-01"), ("金額", "100"), ("備考", "")],
+            [("番号", "2"), ("受付日", "2025-04-02"), ("金額", ""), ("備考", "x")],
+            [("番号", "3"), ("受付日", "2025-07-01"), ("金額", ""), ("備考", "")],
+        ]
+        assert "列「備考」があるのは 3 件中 1 件" in caplog.text
+        assert "列「番号」" not in caplog.text
 
     def test_schema_uses_memo_only_for_long_columns(self, tmp_path):
         """255 文字を超える列だけ長いテキストにする（短いテキストだと後ろが切れる）。"""

@@ -28,7 +28,7 @@ ACCESS_MAX_COLUMNS = 255
 
 def merge_csvs(csv_paths: Sequence[Path], year_folder: Path, date_column: str) -> int:
     """四半期の CSV（``2025年04-06月.csv`` など）を作り、全部の行数を返す。"""
-    columns = _read_header(csv_paths[0])
+    columns = _collect_columns(csv_paths)
     if len(columns) > ACCESS_MAX_COLUMNS:
         raise ComkenError(
             f"列が {len(columns)} 個あります。Access で扱えるのは {ACCESS_MAX_COLUMNS} 列までです。"
@@ -38,7 +38,6 @@ def merge_csvs(csv_paths: Sequence[Path], year_folder: Path, date_column: str) -
             f"日付の列「{date_column}」がありません。ある列: {columns}\n"
             "対処: config.ini の DATE_COLUMN を、Excel の見出しと同じ文字にしてください。"
         )
-    _check_headers(csv_paths, columns)
 
     # 前回だけあった期間の古い CSV まで Access が読まないよう、先に消す
     delete_files(year_folder.glob("*.csv"))
@@ -93,20 +92,25 @@ def _read_header(csv_path: Path) -> list[str]:
         return next(csv.reader(file))
 
 
-def _check_headers(csv_paths: Sequence[Path], columns: list[str]) -> None:
-    different = []
+def _collect_columns(csv_paths: Sequence[Path]) -> list[str]:
+    """全部の Excel の見出しを集める。途中から出てきた列は右端に足す。"""
+    excel_names: dict[str, list[str]] = {}
     for path in csv_paths:
-        header = _read_header(path)
-        if set(header) != set(columns):
-            missing = [column for column in columns if column not in header]
-            extra = [column for column in header if column not in columns]
-            different.append(f"{path.stem}: 無い列={missing} 余分な列={extra}")
-    if different:
-        raise ComkenError(
-            f"見出しが {csv_paths[0].stem} と違う Excel があるため、まとめられません。\n"
-            + "\n".join(different)
-            + "\n対処: Excel の見出しをそろえるか、年度のフォルダを分けてください。"
-        )
+        for column in _read_header(path):
+            excel_names.setdefault(column, []).append(path.stem)
+    # 見出しの名前が変わると 2 つの列に分かれるので、一部の Excel にしか無い列を知らせる
+    for column, names in excel_names.items():
+        if len(names) < len(csv_paths):
+            logger.warning(
+                "列「%s」があるのは %d 件中 %d 件の Excel だけです（%s から %s まで）。"
+                "無い Excel の行は空欄にしました",
+                column,
+                len(csv_paths),
+                len(names),
+                names[0],
+                names[-1],
+            )
+    return list(excel_names)
 
 
 def _iter_rows(csv_paths: Sequence[Path], columns: list[str]) -> Iterator[list[str]]:
@@ -114,10 +118,10 @@ def _iter_rows(csv_paths: Sequence[Path], columns: list[str]) -> Iterator[list[s
         with path.open(encoding=CSV_ENCODING, newline="") as file:
             reader = csv.reader(file)
             header = next(reader)
-            # 列の並びだけが違う Excel は、並べ替えて受け入れる
-            order = [header.index(column) for column in columns]
+            # 列の並びや数が違う Excel もあるので、見出しの名前で合わせる
+            order = [header.index(column) if column in header else None for column in columns]
             for row in reader:
-                yield [row[index] for index in order]
+                yield ["" if index is None else row[index] for index in order]
 
 
 def _long_columns(columns: list[str], row: list[str]) -> list[str]:
