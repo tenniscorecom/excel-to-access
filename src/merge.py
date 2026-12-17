@@ -30,18 +30,17 @@ ACCESS_MAX_COLUMNS = 255
 def merge_csvs(
     years: Mapping[Path, Sequence[Path]],
     last_column: str,
-    rename_columns: Mapping[str, tuple[str, str]],
+    rename_columns: Mapping[str, str],
 ) -> dict[Path, int]:
     """年度のフォルダごとに四半期の CSV（``2025年04-06月.csv`` など）を作り、行数を返す。
 
     ``years`` は、年度のフォルダ → その年度の Excel ごとの CSV。
     どの四半期に入れるかは、Excel のファイル名の日付で決める。
-    ``last_column`` より右の列は捨てる。``rename_columns`` は
-    列記号 →（今の見出し, 新しい見出し）。
+    ``last_column`` より右の列は捨てる。``rename_columns`` は、列記号 → 付けたい名前。
     """
     csv_paths = [path for paths in years.values() for path in paths]
     # 「BK」のような列記号を、左から何番目の列かに直す
-    renames = {column_number(letter): names for letter, names in rename_columns.items()}
+    renames = {column_number(letter): name for letter, name in rename_columns.items()}
     headers = _name_columns(csv_paths, last_column, renames)
     # 同じクエリがどの年度にも使えるよう、列は全部の年度でそろえる
     columns = _collect_columns(headers)
@@ -143,21 +142,21 @@ def _read_header(csv_path: Path) -> list[str]:
 
 
 def _name_columns(
-    csv_paths: Sequence[Path], last_column: str, renames: dict[int, tuple[str, str]]
+    csv_paths: Sequence[Path], last_column: str, renames: dict[int, str]
 ) -> dict[Path, list[str]]:
     """CSV ごとに、付け替えと切り落としを済ませた見出しを返す。"""
-    # 付け替えが 1 回も使われなければ、書き間違いとして後で知らせる
     headers: dict[Path, list[str]] = {}
-    used_renames: set[int] = set()
+    # 付け替えた列の番号 → 元の見出し → その見出しだった Excel の名前（後でログに出す）
+    old_names: dict[int, dict[str, list[str]]] = {number: {} for number in renames}
     errors = []
     for path in csv_paths:
         names: list[str] = []
         for number, header_name in enumerate(_read_header(path), start=1):
             name = header_name
-            # 列がずれた Excel で別の列の名前を変えないよう、今の見出しも合うときだけ変える
-            if number in renames and renames[number][0] == name:
-                name = renames[number][1]
-                used_renames.add(number)
+            # 付け替える列は、元の見出しが何であっても、指定した名前にする
+            if number in renames:
+                name = renames[number]
+                old_names[number].setdefault(header_name, []).append(path.stem)
             # 同じ見出しは、左から「金額」「金額_2」「金額_3」にする
             base_name, count = name, 1
             while name and name in names:
@@ -179,17 +178,33 @@ def _name_columns(
             + "\n対処: src/constants.py の RENAME_COLUMNS で名前を付けるか、"
             "LAST_COLUMN でその列より左を最後にしてください。"
         )
-    unused = [
-        f"{get_column_letter(number)}: {renames[number][0]}"
-        for number in renames
-        if number not in used_renames
-    ]
-    if unused:
-        raise ComkenError(
-            f"RENAME_COLUMNS に書いた列と見出しの組が、どの Excel にもありません: {unused}\n"
-            "対処: 列記号と今の見出しを、Excel と同じにしてください。"
-        )
+    _report_renames(renames, old_names)
     return headers
+
+
+def _report_renames(renames: dict[int, str], old_names: dict[int, dict[str, list[str]]]) -> None:
+    """どの見出しを何に変えたかをログに出す。列記号の書き間違いに気づけるようにするため。"""
+    for number, new_name in renames.items():
+        letter = get_column_letter(number)
+        excel_names = old_names[number]
+        if not excel_names:
+            raise ComkenError(
+                f"RENAME_COLUMNS に書いた {letter} 列が、どの Excel にもありません。\n"
+                "対処: 列記号を直すか、LAST_COLUMN より右の列なら、その行を消してください。"
+            )
+        logger.info("%s 列の見出し %s を「%s」に変えました", letter, list(excel_names), new_name)
+        # 元の見出しが 1 種類でなければ、列のずれた Excel が混ざっているかもしれない
+        if len(excel_names) > 1:
+            details = [
+                f"「{old_name}」{len(names)} 件（{names[0]} など）"
+                for old_name, names in excel_names.items()
+            ]
+            logger.warning(
+                "%s 列の元の見出しが、Excel によって違います: %s。"
+                "列がずれた Excel が無いか確かめてください",
+                letter,
+                "、".join(details),
+            )
 
 
 def _collect_columns(headers: dict[Path, list[str]]) -> list[str]:

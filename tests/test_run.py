@@ -85,7 +85,7 @@ def project(tmp_path, monkeypatch):
     monkeypatch.setattr(run, "OUTPUT_FOLDER", tmp_path / "output")
     monkeypatch.setattr(run, "ACCESS_PATH", tmp_path / "結果.accdb")
     monkeypatch.setattr(run, "LAST_COLUMN", "金額")
-    monkeypatch.setattr(run, "RENAME_COLUMNS", {"A": ("番号", "受付番号")})
+    monkeypatch.setattr(run, "RENAME_COLUMNS", {"A": "受付番号"})
     monkeypatch.setattr(run, "config", Config(tmp_path / "config.ini"))
     monkeypatch.setattr(run, "AccessDatabase", _FakeAccess)
     monkeypatch.setattr(_FakeAccess, "calls", [], raising=False)
@@ -206,7 +206,7 @@ def _merge(
     csv_paths: list[Path],
     year_folder: Path,
     last_column: str = "",
-    renames: dict[str, tuple[str, str]] | None = None,
+    renames: dict[str, str] | None = None,
 ) -> int:
     return merge.merge_csvs({year_folder: csv_paths}, last_column, renames or {})[year_folder]
 
@@ -266,46 +266,57 @@ class TestMergeCsvs:
         assert "列「備考」があるのは 3 件中 1 件" in caplog.text
         assert "列「番号」" not in caplog.text
 
-    def test_renames_by_column_letter_and_cuts_right_side(self, tmp_path):
+    def test_renames_by_column_letter_and_cuts_right_side(self, tmp_path, caplog):
         """列記号で付け替え、残りの同じ見出しは番号を付け、最後の列より右は捨てる。"""
+        caplog.set_level("INFO")
         year_folder = tmp_path / "2025年度"
         year_folder.mkdir()
         first = self._make_csv(
             tmp_path / "a.csv",
             "受付日,備考,備考,備考,最後,,備考\r\n2025-04-01,い,ろ,は,に,ほ,へ\r\n,,,,,,欄外\r\n",
         )
-        # 列がずれて C 列が別の見出しの Excel では、付け替えない
-        shifted = self._make_csv(
-            tmp_path / "b.csv", "受付日,備考,追加,最後,メモ\r\n2025-04-02,い,ろ,は,に\r\n"
+        # C 列の元の見出しが違う Excel も同じ名前にし、列のずれに気づけるよう警告する
+        other = self._make_csv(
+            tmp_path / "b.csv", "受付日,備考,コメント,最後,メモ\r\n2025-04-02,い,ろ,は,に\r\n"
         )
 
-        _merge([first, shifted], year_folder, "最後", {"C": ("備考", "完了備考")})
+        _merge([first, other], year_folder, "最後", {"B": "受付備考", "C": "完了備考"})
 
         assert _read_year(year_folder)[0] == [
             {
                 "受付日": "2025-04-01",
-                "備考": "い",
+                "受付備考": "い",
                 "完了備考": "ろ",
-                "備考_2": "は",
+                "備考": "は",
                 "最後": "に",
-                "追加": "",
             },
             {
                 "受付日": "2025-04-02",
-                "備考": "い",
-                "完了備考": "",
-                "備考_2": "",
+                "受付備考": "い",
+                "完了備考": "ろ",
+                "備考": "",
                 "最後": "は",
-                "追加": "ろ",
             },
         ]
+        assert "B 列の見出し ['備考'] を「受付備考」に変えました" in caplog.text
+        assert "B 列の元の見出しが" not in caplog.text
+        assert "「備考」1 件（a など）、「コメント」1 件（b など）" in caplog.text
+
+    def test_rename_gives_name_to_blank_header(self, tmp_path):
+        year_folder = tmp_path / "2025年度"
+        year_folder.mkdir()
+        source = self._make_csv(tmp_path / "a.csv", "番号,\r\n1,x\r\n")
+
+        _merge([source], year_folder, "", {"B": "メモ"})
+
+        assert _read_year(year_folder)[0] == [{"番号": "1", "メモ": "x"}]
 
     @pytest.mark.parametrize(
         ("last_column", "renames", "message"),
         [
             ("無い列", {}, "LAST_COLUMN"),
             ("", {}, "見出しが空の列があります.*\n.*C 列"),
-            ("備考", {"B": ("違う見出し", "x")}, "どの Excel にもありません"),
+            ("備考", {"C": "x"}, "C 列が、どの Excel にもありません"),
         ],
     )
     def test_wrong_column_settings_stop(self, tmp_path, last_column, renames, message):
