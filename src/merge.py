@@ -1,10 +1,12 @@
-"""src/merge.py — Excel ごとの CSV を四半期ごとの CSV にまとめ、schema.ini を添える。"""
+"""src/merge.py — Excel ごとの CSV を四半期ごとの CSV にまとめ、schema.ini を添える。
+
+四半期どうしは別のファイルなので、全部の年度の四半期を同時に作る。
+"""
 
 import csv
 import logging
-from collections import Counter
-from collections.abc import Iterator, Sequence
-from contextlib import ExitStack
+from collections.abc import Iterator, Mapping, Sequence
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 from comken.core.columns import column_number
@@ -13,7 +15,7 @@ from comken.core.files import atomic_write, delete_files
 from comken.exceptions import ComkenError
 from openpyxl.utils import get_column_letter
 
-from src.convert import CSV_ENCODING
+from src.convert import CSV_ENCODING, WORKER_COUNT
 
 logger = logging.getLogger(__name__)
 
@@ -28,17 +30,17 @@ ACCESS_MAX_COLUMNS = 255
 
 
 def merge_csvs(
-    csv_paths: Sequence[Path],
-    year_folder: Path,
-    last_column: str,
-    rename_texts: Sequence[str],
-) -> int:
-    """四半期の CSV（``2025年04-06月.csv`` など）を作り、全部の行数を返す。
+    years: Mapping[Path, Sequence[Path]], last_column: str, rename_texts: Sequence[str]
+) -> dict[Path, int]:
+    """年度のフォルダごとに四半期の CSV（``2025年04-06月.csv`` など）を作り、行数を返す。
 
+    ``years`` は、年度のフォルダ → その年度の Excel ごとの CSV。
     どの四半期に入れるかは、Excel のファイル名の日付で決める。
     ``last_column`` より右の列は捨てる。``rename_texts`` は ``BK: 備考 → 備考（完了）`` の形。
     """
+    csv_paths = [path for paths in years.values() for path in paths]
     headers = _name_columns(csv_paths, last_column, _parse_renames(rename_texts))
+    # 同じクエリがどの年度にも使えるよう、列は全部の年度でそろえる
     columns = _collect_columns(headers)
     if last_column and last_column not in columns:
         raise ComkenError(
@@ -49,42 +51,73 @@ def merge_csvs(
         raise ComkenError(
             f"列が {len(columns)} 個あります。Access で扱えるのは {ACCESS_MAX_COLUMNS} 列までです。"
         )
+    _warn_no_date(csv_paths)
 
-    # 前回だけあった期間の古い CSV まで Access が読まないよう、先に消す
-    delete_files(year_folder.glob("*.csv"))
-    writers = {}
-    row_counts: Counter[str] = Counter()
+    # 出力する CSV → そこに入れる Excel ごとの CSV と、その見出し
+    sources: dict[Path, dict[Path, list[str]]] = {}
+    for year_folder, paths in years.items():
+        # 前回だけあった期間の古い CSV まで Access が読まないよう、先に消す
+        delete_files(year_folder.glob("*.csv"))
+        for path in paths:
+            output_path = year_folder / f"{_period_name(path)}.csv"
+            sources.setdefault(output_path, {})[path] = headers[path]
+
+    row_counts = dict.fromkeys(years, 0)
     long_columns: set[str] = set()
-    with ExitStack() as stack:
-        for path, names in headers.items():
-            period = _period_name(path)
+    with ProcessPoolExecutor(max_workers=WORKER_COUNT) as executor:
+        jobs = {
+            output_path: executor.submit(_merge_period, output_path, parts, columns)
+            for output_path, parts in sources.items()
+        }
+        for output_path, job in jobs.items():
+            row_count, period_long_columns = job.result()
+            row_counts[output_path.parent] += row_count
+            long_columns |= period_long_columns
+            size_mb = output_path.stat().st_size // (1024 * 1024)
+            logger.info(
+                "%s %s: %d 行（%d MB）",
+                output_path.parent.name,
+                output_path.name,
+                row_count,
+                size_mb,
+            )
+
+    for year_folder in years:
+        csv_names = [path.name for path in sources if path.parent == year_folder]
+        _write_schema(year_folder / "schema.ini", csv_names, columns, long_columns)
+    return row_counts
+
+
+def _merge_period(
+    output_path: Path, parts: dict[Path, list[str]], columns: list[str]
+) -> tuple[int, set[str]]:
+    """四半期 1 つ分の CSV を書き、行数と、255 文字を超える値がある列を返す。"""
+    row_count = 0
+    long_columns: set[str] = set()
+    with (
+        atomic_write(output_path) as temp_path,
+        temp_path.open("w", encoding=CSV_ENCODING, newline="") as file,
+    ):
+        writer = csv.writer(file)
+        writer.writerow(columns)
+        for path, names in parts.items():
             for row in _iter_rows(path, names, columns):
-                if period not in writers:
-                    temp_path = stack.enter_context(atomic_write(year_folder / f"{period}.csv"))
-                    file = stack.enter_context(
-                        temp_path.open("w", encoding=CSV_ENCODING, newline="")
-                    )
-                    writers[period] = csv.writer(file)
-                    writers[period].writerow(columns)
-                writers[period].writerow(row)
-                row_counts[period] += 1
+                writer.writerow(row)
+                row_count += 1
                 if max(map(len, row)) > ACCESS_TEXT_LENGTH:
                     long_columns.update(_long_columns(columns, row))
+    return row_count, long_columns
 
-    csv_names = [f"{period}.csv" for period in row_counts]
-    _write_schema(year_folder / "schema.ini", csv_names, columns, long_columns)
-    for period, row_count in sorted(row_counts.items()):
-        size_mb = (year_folder / f"{period}.csv").stat().st_size // (1024 * 1024)
-        logger.info("%s.csv: %d 行（%d MB）", period, row_count, size_mb)
-    no_date_names = [path.stem for path in headers if _period_name(path) == NO_DATE_NAME]
-    if no_date_names:
+
+def _warn_no_date(csv_paths: Sequence[Path]) -> None:
+    names = [path.stem for path in csv_paths if _period_name(path) == NO_DATE_NAME]
+    if names:
         logger.warning(
             "ファイル名に日付が無い Excel が %d 件あり、%s.csv に入れました: %s",
-            len(no_date_names),
+            len(names),
             NO_DATE_NAME,
-            no_date_names,
+            names,
         )
-    return row_counts.total()
 
 
 def _period_name(csv_path: Path) -> str:

@@ -4,8 +4,8 @@
 Access には処理した結果だけを保存するツールです。
 
 ```
-年度のフォルダ（Excel 約 400 個、8〜9GB）
-  ↓ 1 シートだけ抜き出す（4 本並行。変わっていない Excel は飛ばす）
+年度のフォルダ（Excel 約 400 個、8〜9GB）。「過去分」のように何年度分もまとめて渡してもよい
+  ↓ 1 シートだけ抜き出す（CPU の数だけ並行。変わっていない Excel は飛ばす）
 output/2025年度/2025年04-06月.csv など 4 つ ＋ schema.ini
   ↓ Access はリンクで読むだけ（取り込まない）
 Access の結果の表（T_集計 など）だけが増える
@@ -25,6 +25,7 @@ Access の結果の表（T_集計 など）だけが増える
 |---|---|
 | `src/run.py` | 全体の流れと、Access との件数の突き合わせ |
 | `src/convert.py` | Excel の 1 シート → Excel ごとの CSV |
+| `src/sheet.py` | Excel の 1 シートを速く読む |
 | `src/merge.py` | Excel ごとの CSV → 四半期の CSV と `schema.ini` |
 | `access/YearImport.bas` | Access に入れる VBA |
 | `access/クエリ例.sql` | Access に保存するクエリの見本 |

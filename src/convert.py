@@ -1,8 +1,7 @@
 """src/convert.py — Excel の 1 シートを、Excel 1 ファイルにつき 1 つの CSV へ移す。
 
-23MB の Excel は 1 つ読むのに 10 秒以上かかり、年度分（約 400 ファイル）では 1 時間を超える。
-そのため数本ずつ並行して読み、前に移したあと変わっていない Excel は飛ばす
-（途中で止まっても、もう一度動かせば続きから始まる）。
+全体の時間のほとんどはここで使う。CPU の数だけ並行して読み、前に移したあと変わっていない
+Excel は飛ばす（途中で止まっても、もう一度動かせば続きから始まる）。
 """
 
 import csv
@@ -14,12 +13,14 @@ from pathlib import Path
 
 from comken.core.files import atomic_write
 from comken.exceptions import ComkenError
-from comken.toolbox.excel import Excel
+
+from src.sheet import read_sheet
 
 logger = logging.getLogger(__name__)
 
-# 同時に読む本数。増やすと速くなるが、1 本あたり数百 MB のメモリを使う
-WORKER_COUNT = 4
+# 同時に動かす本数。CPU の数より増やしても速くならない。メモリは 1 本で 200MB ほど使うので、
+# 8GB の PC でも動くよう 16 本までにする
+WORKER_COUNT = min(os.cpu_count() or 1, 16)
 # 経過をログに出す間隔（ファイル数）
 PROGRESS_INTERVAL = 20
 CSV_ENCODING = "utf-8-sig"
@@ -66,11 +67,8 @@ def _is_converted(excel_path: Path, csv_path: Path) -> bool:
 
 def _convert(excel_path: Path, csv_path: Path, sheet_name: str, header_row: int) -> None:
     modified_at = excel_path.stat().st_mtime
-    with Excel(excel_path, read_only=True) as book:
-        # Excel.read は、空の見出しや同じ見出しがあると止まる。ここでは見出しを変えずに写し、
-        # 名前の付け替えと切り落としは merge.py でする（設定を変えても Excel を読み直さずに済む）
-        book._ensure_sheet_exists(sheet_name)
-        rows = book._computed._read_computed_rows(sheet_name, header_row)
+    # 見出しの付け替えと切り落としは merge.py でする（設定を変えても Excel を読み直さずに済む）
+    rows = read_sheet(excel_path, sheet_name, header_row)
     if not rows:
         raise ComkenError(f"シート「{sheet_name}」の {header_row} 行目より下が空です。")
 

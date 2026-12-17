@@ -59,12 +59,21 @@ def _read_year(year_folder: Path) -> list[list[dict[str, str]]]:
     return tables
 
 
-def _read_numbers(year_folder: Path) -> dict[str, list[str]]:
+def _read_column(year_folder: Path, column: str) -> dict[str, list[str]]:
     names = sorted(path.stem for path in year_folder.glob("*.csv"))
     return {
-        name: [row["番号"] for row in rows]
+        name: [row[column] for row in rows]
         for name, rows in zip(names, _read_year(year_folder), strict=True)
     }
+
+
+def _set_input(monkeypatch: pytest.MonkeyPatch, project: Path, folder: Path) -> None:
+    # Config は同じパスを読み直さないので、別のファイルに書く
+    text = (project / "config.ini").read_text(encoding="utf-8")
+    text = text.replace("./input/2025年度", str(folder))
+    path = project / "別の入力.ini"
+    path.write_text(text, encoding="utf-8")
+    monkeypatch.setattr(run, "config", Config(path))
 
 
 @pytest.fixture
@@ -124,6 +133,41 @@ class TestRun:
         assert after["a.xlsx"] == converted["a.xlsx"]
         assert after["b.xlsx"] != converted["b.xlsx"]
 
+    def test_folder_of_years_runs_every_year(self, project, monkeypatch):
+        """中に年度のフォルダがあれば全部の年度を処理し、列はどの年度でもそろえる。"""
+        past = project / "過去分"
+        _make_excel(past / "2022年度/売上_20220401.xlsx", [["1", DAY, 10]])
+        _make_excel(past / "2022年度/売上_20230331.xlsx", [["2", DAY, 20]])
+        added: list[str | None] = ["番号", "受付日", "追加", "金額"]
+        _make_excel(past / "23年度/下期/売上_20231001.xlsx", [["3", DAY, "x", 30]], added)
+        _set_input(monkeypatch, project, past)
+
+        run.run()
+
+        first = project / "output/2022年度"
+        second = project / "output/23年度"
+        assert _read_column(first, "受付番号") == {
+            "2022年04-06月": ["1"],
+            "2023年01-03月": ["2"],
+        }
+        assert _read_column(second, "受付番号") == {"2023年10-12月": ["3"]}
+        assert _read_column(first, "追加") == {"2022年04-06月": [""], "2023年01-03月": [""]}
+        assert _read_column(second, "追加") == {"2023年10-12月": ["x"]}
+        schema = (first / "schema.ini").read_text(encoding="cp932")
+        assert "[2023年01-03月.csv]" in schema
+        assert "[2023年10-12月.csv]" not in schema
+        assert _FakeAccess.calls == [("ImportYear", "2022年度"), ("ImportYear", "23年度")]
+
+    def test_excel_outside_year_folders_stops(self, project, monkeypatch):
+        """年度のフォルダに入れ忘れた Excel は、黙って飛ばさずに知らせる。"""
+        past = project / "過去分"
+        _make_excel(past / "2022年度/a.xlsx", [["1", DAY, 10]])
+        _make_excel(past / "入れ忘れ.xlsx", [["2", DAY, 20]])
+        _set_input(monkeypatch, project, past)
+
+        with pytest.raises(ComkenError, match="入れ忘れ"):
+            run.run()
+
     def test_broken_excel_stops_before_merge(self, project):
         """読めない Excel があれば全部の名前を出して止まり、欠けた年度の CSV は作らない。"""
         folder = project / "input/2025年度"
@@ -164,7 +208,7 @@ def _merge(
     last_column: str = "",
     renames: tuple[str, ...] = (),
 ) -> int:
-    return merge.merge_csvs(csv_paths, year_folder, last_column, renames)
+    return merge.merge_csvs({year_folder: csv_paths}, last_column, renames)[year_folder]
 
 
 class TestMergeCsvs:
@@ -186,7 +230,7 @@ class TestMergeCsvs:
 
         assert _merge(sources, year_folder) == 5
 
-        assert _read_numbers(year_folder) == {
+        assert _read_column(year_folder, "番号") == {
             "2025年04-06月": ["1", "2"],
             "2025年07-09月": ["3"],
             "2026年01-03月": ["4"],
@@ -198,7 +242,7 @@ class TestMergeCsvs:
             assert f"[{path.name}]" in schema
 
         _merge(sources[:1], year_folder)
-        assert list(_read_numbers(year_folder)) == ["2025年04-06月"]
+        assert list(_read_column(year_folder, "番号")) == ["2025年04-06月"]
 
     def test_adds_different_columns_to_the_right(self, tmp_path, caplog):
         """見出しの並び・過不足が Excel ごとに違っても、名前で合わせて全部の列を残す。"""
