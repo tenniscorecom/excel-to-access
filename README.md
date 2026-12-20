@@ -8,8 +8,7 @@
   ↓ 1 シートだけ抜き出す（CPU の数だけ並行。変わっていない Excel は飛ばす）
 output/年度/Excelごと/明細_1行目/〇〇.xlsx.csv
   ↓ 見出しの付け替え・番号付け・列そろえ
-output/明細.sqlite の「明細_2025年度」などの表（年度ごとに 1 つ）
-  ↓ 全部の年度をつないだビュー「明細」
+output/明細.sqlite の表「明細」（全部の年度を 1 つに。年度は「年度」列で見分ける）
 queries/ の .sql を 1 つずつ実行
   ↓
 output/集計.xlsx（.sql 1 つにつき 1 シート）
@@ -32,7 +31,7 @@ output/集計.xlsx（.sql 1 つにつき 1 シート）
 | `src/run.py` | 全体の流れ |
 | `src/convert.py` | Excel の 1 シート → Excel ごとの CSV |
 | `src/sheet.py` | Excel の 1 シートを速く読む |
-| `src/load.py` | Excel ごとの CSV → SQLite の年度ごとの表とビュー「明細」 |
+| `src/load.py` | Excel ごとの CSV → SQLite の表「明細」（全部の年度を 1 つに） |
 | `src/report.py` | `queries/` の `.sql` → `集計.xlsx` |
 | `queries/集計.sql.例` | 集計の SQL の見本（`.sql` で終わらないので実行されない） |
 

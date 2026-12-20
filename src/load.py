@@ -1,7 +1,7 @@
-"""src/load.py — Excel ごとの CSV を SQLite の年度ごとの表に入れる。
+"""src/load.py — Excel ごとの CSV を SQLite の表「明細」に入れる。
 
 Access には明細を入れられなくなった（2GB の制限）ので、明細は全部 SQLite に入れる。
-年度ごとに 1 つの表（明細_2025年度など）を作り、全部の年度をつないだビュー「明細」を毎回作り直す。
+全部の年度を 1 つの表「明細」に入れて、年度は「年度」列で見分ける。
 同じ年度でも、CSV と見出しが変わってなければ入れ直さない（指紋で判断する）。
 """
 
@@ -23,14 +23,16 @@ from src.sheet import normalize_name
 
 logger = logging.getLogger(__name__)
 
-# 年度ごとの表の名前の前置き。「明細_」で始まる表をビュー「明細」に入れる
-TABLE_PREFIX = "明細_"
-# 全部の年度をつないだビューの名前
-VIEW_NAME = "明細"
+# 明細を入れる表の名前。全部の年度をこの 1 つの表に入れて、年度列で見分ける
+TABLE_NAME = "明細"
+# 年度の索引の名前。年度を消すときに全行を読まずに済むように作る
+INDEX_NAME = "明細_年度"
 # どの年度をどこまで入れたかを残す表
 RECORD_TABLE = "取込記録"
+# 年度を見る列の名前。年度を消したり数えたりするときの目印に使う
+YEAR_COLUMN = "年度"
 # 表の最初に足す列。年度・ファイルの日付・元のExcel
-FIXED_COLUMNS = ("年度", "ファイルの日付", "元のExcel")
+FIXED_COLUMNS = (YEAR_COLUMN, "ファイルの日付", "元のExcel")
 # SQLite の 1 つの表に置ける列数（SQLite の既定の上限。先頭の 3 列も含む）
 MAX_COLUMNS = 2000
 # 1 回に入れる行数。まとめて入れるほど SQLite への書き込みが速い
@@ -44,7 +46,7 @@ def load_years(
     rename_columns: Mapping[str, str | list[str]],
     database_path: Path,
 ) -> dict[str, int]:
-    """年度ごとに、Excel ごとの CSV を SQLite の表に入れる。入れた行数を返す。
+    """年度ごとに、Excel ごとの CSV を SQLite の表「明細」に入れる。入れた行数を返す。
 
     ``years`` は 年度名 → {年度から見た Excel の相対パス: Excel ごとの CSV}。
     """
@@ -53,36 +55,34 @@ def load_years(
     row_counts: dict[str, int] = {}
     # 1 つのファイルに並行して書くとロックで止まるので、年度は 1 つずつ順に入れる
     with closing(sqlite3.connect(database_path, isolation_level=None)) as connection:
+        _check_not_old_view(connection, database_path)
         _create_record_table(connection)
+        _create_detail_table(connection)
         for year, files in years.items():
             row_counts[year] = _load_year(connection, year, files, headers)
     return row_counts
 
 
-def create_view(database_path: Path) -> None:
-    """全部の年度の表をつないだビュー「明細」を作り直す。"""
-    with closing(sqlite3.connect(database_path, isolation_level=None)) as connection:
-        tables = _detail_tables(connection)
-        if not tables:
-            logger.info("年度ごとの表が無いので、ビュー「%s」は作りません", VIEW_NAME)
-            return
-        columns: list[str] = []
-        table_columns: dict[str, list[str]] = {}
-        for table in tables:
-            names = [row[1] for row in connection.execute(f"PRAGMA table_info({_quote(table)})")]
-            table_columns[table] = names
-            for name in names:
-                if name not in columns:
-                    columns.append(name)
-        selects = [
-            "SELECT "
-            + ", ".join(_select_columns(table_columns[table], columns))
-            + f" FROM {_quote(table)}"
-            for table in tables
-        ]
-        connection.execute(f"DROP VIEW IF EXISTS {_quote(VIEW_NAME)}")
-        connection.execute(f"CREATE VIEW {_quote(VIEW_NAME)} AS {' UNION ALL '.join(selects)}")
-    logger.info("ビュー「%s」を作り直しました（%d 年度の表）", VIEW_NAME, len(tables))
+def _check_not_old_view(connection: sqlite3.Connection, database_path: Path) -> None:
+    """前の版で作ったビュー「明細」があれば、黙って壊さずに止まる。"""
+    row = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'view' AND name = ?", (TABLE_NAME,)
+    ).fetchone()
+    if row is not None:
+        raise ComkenError(
+            f"{database_path.name} の「{TABLE_NAME}」がビューとして残っています。\n"
+            "対処: 前の版で作った output/明細.sqlite を消してから、もう一度実行してください。"
+        )
+
+
+def _create_detail_table(connection: sqlite3.Connection) -> None:
+    """明細の表と、年度を見るための索引を用意する。"""
+    connection.execute(_create_table_sql(TABLE_NAME, FIXED_COLUMNS))
+    # 年度を消すときに全行を読まずに済むように、年度に索引を張る
+    connection.execute(
+        f"CREATE INDEX IF NOT EXISTS {_quote(INDEX_NAME)} "
+        f"ON {_quote(TABLE_NAME)}({_quote(YEAR_COLUMN)})"
+    )
 
 
 def _prepare_headers(
@@ -111,25 +111,19 @@ def _load_year(
     files: Mapping[str, Path],
     headers: Mapping[Path, list[str]],
 ) -> int:
-    """1 年度の表を作り、行を全部入れて、行数を返す。"""
+    """1 年度の行を表「明細」に入れ、行数を返す。"""
     # 年度の中で順番を固定する（列の並びと行の並びが毎回同じになるように）
     ordered = [(relative_path, files[relative_path]) for relative_path in sorted(files)]
     columns = _collect_columns({path: headers[path] for _, path in ordered})
     all_columns = [*FIXED_COLUMNS, *columns]
-    if len(all_columns) > MAX_COLUMNS:
-        raise ComkenError(
-            f"{year} の列が {len(all_columns)} 個あります。"
-            f"SQLite で使えるのは {MAX_COLUMNS} 列までです。\n"
-            "対処: Excel の列を減らすか、RENAME_COLUMNS で同じ列にまとめてください。"
-        )
-    table_name = TABLE_PREFIX + year
+    _check_column_limit(connection, year, all_columns)
     fingerprint = _fingerprint(ordered, headers, columns)
     if _is_loaded(connection, year, fingerprint):
         logger.info("%s は変わっていないので入れ直しません", year)
         return _loaded_count(connection, year)
-    row_count = _write_table(
+    row_count = _write_year(
         connection,
-        table_name,
+        year,
         all_columns,
         _iter_year_rows(year, ordered, headers, columns),
     )
@@ -138,32 +132,78 @@ def _load_year(
     return row_count
 
 
-def _write_table(
+def _check_column_limit(connection: sqlite3.Connection, year: str, columns: Sequence[str]) -> None:
+    """表の今の列と今回の列を合わせた数が上限を超えると止まる。"""
+    merged = _merged_columns(connection, columns)
+    if len(merged) > MAX_COLUMNS:
+        raise ComkenError(
+            f"{year} の列が {len(merged)} 個あります。"
+            f"SQLite で使えるのは {MAX_COLUMNS} 列までです。\n"
+            "対処: Excel の列を減らすか、RENAME_COLUMNS で同じ列にまとめてください。"
+        )
+
+
+def _merged_columns(connection: sqlite3.Connection, columns: Sequence[str]) -> list[str]:
+    """表の今の列と今回の列を合わせたもの（表の今の列が先）。"""
+    merged = _table_columns(connection)
+    for name in columns:
+        if name not in merged:
+            merged.append(name)
+    return merged
+
+
+def _write_year(
     connection: sqlite3.Connection,
-    table_name: str,
+    year: str,
     columns: Sequence[str],
     rows: Iterator[tuple[str, ...]],
 ) -> int:
-    """表を作り、行を全部入れて、入った行数を返す。"""
-    # 古い表は先に落とす。1 つの表から DELETE すると、消す行の分だけ
-    # ジャーナル（一時ファイル）が膨らむ（1 年度で 10GB ほど）ため、表ごと作り直す
-    connection.execute(f"DROP TABLE IF EXISTS {_quote(table_name)}")
+    """表「明細」の中の 1 年度の行を入れ直す。入れた行数を返す。
+
+    1 つのトランザクションでやる。途中で止まったときは、その年度は前の中身のまま残る。
+    """
     connection.execute("BEGIN")
     try:
-        connection.execute(_create_table_sql(table_name, columns))
-        read_count = _insert_rows(connection, _insert_sql(table_name, columns), rows)
+        # 前の年度の行を消してから入れる。消した行の分だけ
+        # ジャーナル（一時ファイル）が膨らむ（1 年度で 10GB ほど）
+        connection.execute(
+            f"DELETE FROM {_quote(TABLE_NAME)} WHERE {_quote(YEAR_COLUMN)} = ?", (year,)
+        )
+        # 今回から出た列は表の右に足す
+        _add_columns(connection, columns)
+        read_count = _insert_rows(connection, _insert_sql(columns), rows)
+        stored = connection.execute(
+            f"SELECT COUNT(*) FROM {_quote(TABLE_NAME)} WHERE {_quote(YEAR_COLUMN)} = ?",
+            (year,),
+        ).fetchone()[0]
+        if stored != read_count:
+            raise ComkenError(
+                f"{year} に入れた行数 {stored} が、CSV の行数 {read_count} と違います。\n"
+                f"「{TABLE_NAME}」の {year} は前のままです。\n"
+                "対処: Excel を確かめて、もう一度実行してください。"
+            )
         connection.execute("COMMIT")
     except BaseException:
         if connection.in_transaction:
             connection.execute("ROLLBACK")
         raise
-    stored = connection.execute(f"SELECT COUNT(*) FROM {_quote(table_name)}").fetchone()[0]
-    if stored != read_count:
-        raise ComkenError(
-            f"{table_name} に入れた行数 {stored} が、CSV の行数 {read_count} と違います。"
-            f"「{table_name}」は正しくないので、使わないでください。"
-        )
     return read_count
+
+
+def _add_columns(connection: sqlite3.Connection, columns: Sequence[str]) -> None:
+    """表に無い列を、右に足す。
+
+    入れる前に足しておくと、前の年度の行はその列が空文字のまま残る
+    （今まで、年度ごとに表を分けていたときと同じ結果）。
+    """
+    existing = _table_columns(connection)
+    for name in columns:
+        if name in existing:
+            continue
+        connection.execute(
+            f"ALTER TABLE {_quote(TABLE_NAME)} ADD COLUMN {_quote(name)} TEXT DEFAULT ''"
+        )
+        existing.append(name)
 
 
 def _insert_rows(
@@ -231,13 +271,21 @@ def _fingerprint(
 
 
 def _is_loaded(connection: sqlite3.Connection, year: str, fingerprint: str) -> bool:
-    """指紋が同じで表もあれば、入れ直さなくてよい。"""
+    """指紋が同じで表にも行があれば、入れ直さなくてよい。"""
     row = connection.execute(
         f"SELECT 指紋 FROM {_quote(RECORD_TABLE)} WHERE 年度 = ?", (year,)
     ).fetchone()
     if row is None or row[0] != fingerprint:
         return False
-    return _table_exists(connection, TABLE_PREFIX + year)
+    return _has_rows(connection, year)
+
+
+def _has_rows(connection: sqlite3.Connection, year: str) -> bool:
+    """表「明細」にその年度の行があるか調べる。"""
+    row = connection.execute(
+        f"SELECT 1 FROM {_quote(TABLE_NAME)} WHERE {_quote(YEAR_COLUMN)} = ? LIMIT 1", (year,)
+    ).fetchone()
+    return row is not None
 
 
 def _loaded_count(connection: sqlite3.Connection, year: str) -> int:
@@ -266,41 +314,29 @@ def _create_record_table(connection: sqlite3.Connection) -> None:
     )
 
 
-def _table_exists(connection: sqlite3.Connection, name: str) -> bool:
-    """表があるか調べる。"""
-    row = connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
-    ).fetchone()
-    return row is not None
-
-
-def _detail_tables(connection: sqlite3.Connection) -> list[str]:
-    """年度ごとの表の名前を、表の名前の順に返す。"""
-    names = [
-        row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
-    ]
-    return sorted(name for name in names if name.startswith(TABLE_PREFIX))
-
-
-def _select_columns(table_names: Sequence[str], columns: Sequence[str]) -> list[str]:
-    """表に無い列は空文字で埋める（ビューの列を揃えるため）。"""
-    return [_quote(name) if name in table_names else f"'' AS {_quote(name)}" for name in columns]
+def _table_columns(connection: sqlite3.Connection) -> list[str]:
+    """表の今の列の名前を、並び順で返す。"""
+    return [row[1] for row in connection.execute(f"PRAGMA table_info({_quote(TABLE_NAME)})")]
 
 
 def _create_table_sql(table_name: str, columns: Sequence[str]) -> str:
-    """全部 TEXT の表を作る。
+    """全部 TEXT の表を作る（無ければ作る）。
 
     数値や日付への変換はクエリで CAST する（Access の schema.ini と同じ考え）。
     """
     definitions = ", ".join(f"{_quote(name)} TEXT" for name in columns)
-    return f"CREATE TABLE {_quote(table_name)} ({definitions})"
+    return f"CREATE TABLE IF NOT EXISTS {_quote(table_name)} ({definitions})"
 
 
-def _insert_sql(table_name: str, columns: Sequence[str]) -> str:
-    """行を入れる SQL を作る。"""
+def _insert_sql(columns: Sequence[str]) -> str:
+    """行を入れる SQL を作る。
+
+    その年度の列だけを名前に指定する。表にあってその年度に無い列は
+    足したときの既定値（空文字）になる。
+    """
     names = ", ".join(_quote(name) for name in columns)
     placeholders = ", ".join("?" for _ in columns)
-    return f"INSERT INTO {_quote(table_name)} ({names}) VALUES ({placeholders})"
+    return f"INSERT INTO {_quote(TABLE_NAME)} ({names}) VALUES ({placeholders})"
 
 
 def _quote(name: str) -> str:

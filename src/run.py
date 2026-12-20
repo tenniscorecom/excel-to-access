@@ -23,7 +23,7 @@ from src.constants import (
     YEAR_FOLDER_SUFFIX,
 )
 from src.convert import convert_excels
-from src.load import create_view, load_years
+from src.load import load_years
 from src.report import write_reports
 
 logger = logging.getLogger(__name__)
@@ -34,7 +34,7 @@ LOCK_FILE_PREFIX = "~$"
 
 
 def run() -> None:
-    """INPUT_FOLDER の Excel を年度ごとの表にして SQLite に入れ、集計を Excel に出す。"""
+    """INPUT_FOLDER の Excel を表「明細」に年度ごとの行として入れ、集計を Excel に出す。"""
     # ── 1. 年度ごとに Excel を集める ──
     excels = {
         folder: _find_excels(folder) for folder in _find_year_folders(config.FILES.INPUT_FOLDER)
@@ -61,13 +61,10 @@ def run() -> None:
             targets.append((path, csv_path))
     convert_excels(targets, SHEET_NAME, HEADER_ROW, LAST_COLUMN_NAMES)
 
-    # ── 3. 年度ごとの表を SQLite に入れる ──
+    # ── 3. 表「明細」に年度ごとの行を入れる ──
     load_years(years, RENAME_COLUMNS, DATABASE_PATH)
 
-    # ── 4. 全部の年度をつないだビュー「明細」を作り直す ──
-    create_view(DATABASE_PATH)
-
-    # ── 5. queries/ の SQL を実行して、集計.xlsx に書く ──
+    # ── 4. queries/ の SQL を実行して、集計.xlsx に書く ──
     write_reports(QUERY_FOLDER, RESULT_PATH, DATABASE_PATH)
 
     size_mb = DATABASE_PATH.stat().st_size // (1024 * 1024)

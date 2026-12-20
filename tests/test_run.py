@@ -11,7 +11,7 @@ import pytest
 from comken import Config
 from comken.exceptions import ComkenError
 from comken.runtime import dry_run
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 
 from src import run
 
@@ -33,7 +33,7 @@ def _make_excel(path: Path, rows: list[list[object]], headers: list[str | None] 
 
 
 def _read_rows(database_path: Path, name: str) -> list[dict[str, str]]:
-    """SQLite の表（またはビュー）を全部読み出す。"""
+    """SQLite の表を全部読み出す。"""
     with closing(sqlite3.connect(database_path)) as connection:
         connection.row_factory = sqlite3.Row
         rows = connection.execute(f'SELECT * FROM "{name}"').fetchall()
@@ -67,7 +67,7 @@ def project(tmp_path, monkeypatch):
 
 
 class TestRun:
-    def test_loads_excels_of_subfolders_into_year_table(self, project):
+    def test_loads_excels_of_subfolders_into_detail_table(self, project):
         """中のフォルダの Excel も含めて 1 つの表にする。"""
         folder = project / "input/2025年度"
         _make_excel(folder / "売上_20250401.xlsx", [["001", DAY, 100], ["A03", DAY, "1,500"]])
@@ -76,7 +76,7 @@ class TestRun:
 
         run.run()
 
-        rows = _read_rows(project / "output/明細.sqlite", "明細_2025年度")
+        rows = _read_rows(project / "output/明細.sqlite", "明細")
         # 行は相対パスの順に並ぶ（下のフォルダが先）
         assert [row["元のExcel"] for row in rows] == [
             "下期/売上_20250701.xlsx",
@@ -101,7 +101,7 @@ class TestRun:
 
         run.run()
 
-        rows = _read_rows(project / "output/明細.sqlite", "明細_2025年度")
+        rows = _read_rows(project / "output/明細.sqlite", "明細")
         day = "2025-04-01 00:00:00"
         assert [(row["受付番号"], row["受付日"], row["金額"], row["追加"]) for row in rows] == [
             ("1", day, "100", ""),
@@ -126,8 +126,12 @@ class TestRun:
         monkeypatch.setattr(run, "LAST_COLUMN_NAMES", ["受付日"])
         run.run()
 
-        rows = _read_rows(project / "output/明細.sqlite", "明細_2025年度")
-        assert list(rows[0]) == ["年度", "ファイルの日付", "元のExcel", "受付番号", "受付日"]
+        rows = _read_rows(project / "output/明細.sqlite", "明細")
+        # 表は 1 つなので、前の列は消さずに空文字のまま残る
+        columns = ["年度", "ファイルの日付", "元のExcel", "受付番号", "受付日", "金額"]
+        assert list(rows[0]) == columns
+        assert [row["受付番号"] for row in rows] == ["1"]
+        assert rows[0]["金額"] == ""
 
     def test_second_run_reads_only_changed_excel(self, project):
         """変わった Excel だけ読み直し、消えた Excel の行は残さない。"""
@@ -145,14 +149,14 @@ class TestRun:
         (folder / "c.xlsx").unlink()
         run.run()
 
-        rows = _read_rows(project / "output/明細.sqlite", "明細_2025年度")
+        rows = _read_rows(project / "output/明細.sqlite", "明細")
         assert [row["受付番号"] for row in rows] == ["a", "b2"]
         after = {path.stem: path.stat().st_ino for path in (project / "output").rglob("*.xlsx.csv")}
         assert after["a.xlsx"] == converted["a.xlsx"]
         assert after["b.xlsx"] != converted["b.xlsx"]
 
     def test_folder_of_years_runs_every_year(self, project, monkeypatch):
-        """中に年度のフォルダがあれば全部の年度を処理し、年度ごとに表ができる。"""
+        """中に年度のフォルダがあれば全部の年度を処理し、1 つの表に年度ごとの行が入る。"""
         past = project / "過去分"
         _make_excel(past / "2022年度/売上_20220401.xlsx", [["1", DAY, 10]])
         _make_excel(past / "2022年度/売上_20230331.xlsx", [["2", DAY, 20]])
@@ -163,18 +167,16 @@ class TestRun:
         run.run()
 
         database = project / "output/明細.sqlite"
-        assert [row["受付番号"] for row in _read_rows(database, "明細_2022年度")] == ["1", "2"]
-        assert [row["受付番号"] for row in _read_rows(database, "明細_23年度")] == ["3"]
-        # 全部の年度をつないだビューになる。ある年度に無い列は空文字
-        view = _read_rows(database, "明細")
-        assert [(row["年度"], row["受付番号"], row["追加"]) for row in view] == [
+        rows = _read_rows(database, "明細")
+        # ある年度に無い列は空文字
+        assert [(row["年度"], row["受付番号"], row["追加"]) for row in rows] == [
             ("2022年度", "1", ""),
             ("2022年度", "2", ""),
             ("23年度", "3", "x"),
         ]
 
-    def test_view_keeps_years_that_were_not_processed(self, project, monkeypatch):
-        """今回動かさなかった年度の表も、ビュー「明細」に入る。"""
+    def test_keeps_years_that_were_not_processed(self, project, monkeypatch):
+        """今回動かさなかった年度の行も、表「明細」に残る。"""
         past = project / "過去分"
         _make_excel(past / "2022年度/売上_20220401.xlsx", [["1", DAY, 10]])
         _set_input(monkeypatch, project, past)
@@ -185,8 +187,8 @@ class TestRun:
         run.run()
 
         database = project / "output/明細.sqlite"
-        view = _read_rows(database, "明細")
-        assert [(row["年度"], row["受付番号"]) for row in view] == [
+        rows = _read_rows(database, "明細")
+        assert [(row["年度"], row["受付番号"]) for row in rows] == [
             ("2022年度", "1"),
             ("2025年度", "2"),
         ]
@@ -235,7 +237,7 @@ class TestRun:
         os.utime(folder / "売上_20250401.xlsx", (later, later))
         run.run()
 
-        rows = _read_rows(database, "明細_2025年度")
+        rows = _read_rows(database, "明細")
         assert [row["受付番号"] for row in rows] == ["002"]
 
     def test_same_fingerprint_skips_loading(self, project, monkeypatch, caplog):
@@ -245,16 +247,19 @@ class TestRun:
         _make_excel(folder / "売上_20250401.xlsx", [["001", DAY, 100]])
         database = project / "output/明細.sqlite"
         run.run()
-        # 表を作り直したら消える目印を入れる
+        # 入れ直さなかったときの目印を入れる
         with closing(sqlite3.connect(database)) as connection:
-            connection.execute('INSERT INTO "明細_2025年度" (年度) VALUES (?)', ("目印",))
+            connection.execute(
+                'INSERT INTO "明細" ("年度", "ファイルの日付", "元のExcel") VALUES (?, ?, ?)',
+                ("2025年度", "", "目印"),
+            )
             connection.commit()
 
         run.run()
 
         assert "変わっていないので入れ直しません" in caplog.text
-        assert [row["年度"] for row in _read_rows(database, "明細_2025年度")] == [
-            "2025年度",
+        assert [row["元のExcel"] for row in _read_rows(database, "明細")] == [
+            "売上_20250401.xlsx",
             "目印",
         ]
 
@@ -262,6 +267,23 @@ class TestRun:
         monkeypatch.setattr(run, "RENAME_COLUMNS", {"番号": "受付番号2"})
         run.run()
 
-        rows = _read_rows(database, "明細_2025年度")
-        assert [row["年度"] for row in rows] == ["2025年度"]
+        rows = _read_rows(database, "明細")
+        assert [row["元のExcel"] for row in rows] == ["売上_20250401.xlsx"]
         assert "受付番号2" in rows[0]
+
+    def test_writes_aggregate_from_the_detail_table(self, project):
+        """集計の SQL（FROM 明細）が今まで通り集計.xlsx になる。"""
+        folder = project / "input/2025年度"
+        _make_excel(folder / "売上_20250401.xlsx", [["001", DAY, 100]])
+        queries = project / "queries"
+        queries.mkdir(parents=True, exist_ok=True)
+        (queries / "集計.sql").write_text(
+            "SELECT 年度, SUM(CAST(金額 AS INTEGER)) AS 合計 FROM 明細 GROUP BY 年度",
+            encoding="utf-8",
+        )
+
+        run.run()
+
+        workbook = load_workbook(project / "output/集計.xlsx")
+        rows = list(workbook["集計"].values)
+        assert rows == [("年度", "合計"), ("2025年度", 100)]
