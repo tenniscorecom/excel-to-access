@@ -34,24 +34,24 @@ RENAME_COLUMNS: dict[str, str | list[str]] = {}
 # ━━ 2. 場所 ━━
 
 # CSV の出力先。この下に年度のフォルダができる。1 年度で 10GB ほど空けておく（5 年度なら 50GB）。
-# 共有フォルダではなく、動かす PC の中にする（Access が何GBも読むため）
+# 共有フォルダではなく、動かす PC の中にする（SQLite に何GBも書くため）
 OUTPUT_FOLDER: Path = project_dir() / "output"
-# 結果をためる Access。書き方の例: Path(r"C:\作業\結果.accdb")
-# None にすると、CSV を作るところまでで終わる
-ACCESS_PATH: Path | None = None
-# True にすると、処理の前に Access と同じ場所の backup フォルダへ Access のファイルを丸ごと写す。
-# 控えは 1 つだけ残し、前回から変わっていなければ写さない。
-# Access と同じ大きさの空きが要る。False のときは控えを取らないので、処理の途中で落ちて
-# Access が壊れたら、CSV から作り直す（もう一度 実行.bat を動かす）。
-ACCESS_BACKUP = False
+# 明細を全部入れる SQLite のファイル。Access の 2GB 制限に当たらないので、何年分でも入る。
+# 1 年度の Excel ごとの CSV が 10GB ほど、SQLite も同じくらいになるので、
+# CSV に加えて 1 年度で 10GB ほど空きが要る（output 全体で 1 年度 20GB ほど）。
+# 年度ごとに表を分けてあるので、年度をやり直すときにジャーナル（一時ファイル）が膨らまない。
+DATABASE_PATH: Path = OUTPUT_FOLDER / "明細.sqlite"
+# 集計の SQL を置くフォルダ。ここにある *.sql を 1 つずつ実行し、集計.xlsx の 1 シートずつになる。
+# SQL はここに置く（Python には書かない）。".sql" で終わらないファイル（見本など）は実行されない
+QUERY_FOLDER: Path = project_dir() / "queries"
+# 集計の結果を書く Excel。queries/ に .sql が 1 つも無ければ作らない。
+# Excel で開いていると書けないので、集計のあとは閉じる
+RESULT_PATH: Path = OUTPUT_FOLDER / "集計.xlsx"
 # 何年度分もまとめて処理するとき、名前がこれで終わるフォルダを 1 年度分とみなす
 YEAR_FOLDER_SUFFIX = "年度"
 
 # ━━ 3. 大きさと速さ ━━
 
-# CSV 1 つに入れる月数。3 = 四半期、1 = 月ごと。
-# Access は CSV の 4GB を超えた分の行をエラーも出さずに捨てるので、4GB に近ければ 1 にする
-MONTHS_PER_CSV = 3
 # 同時に動かす本数。CPU の数より増やしても速くならない。メモリは 1 本で 200MB ほど使うので、
 # 8GB の PC でも動くよう 16 本までにする。ほかの作業が重くなるときは 4 などに減らす
 WORKER_COUNT = min(os.cpu_count() or 1, 16)

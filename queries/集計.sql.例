@@ -1,0 +1,6 @@
+-- 見本。名前を「集計.sql」に変えると、実行.bat のたびに 集計.xlsx の「集計」シートに出る。
+-- 列の名前（支店・金額）は見本なので、実際の列に直す。明細の列は全部文字なので、計算する列は CAST する。
+SELECT 年度, 支店, COUNT(*) AS 件数, SUM(CAST(REPLACE(金額, ',', '') AS INTEGER)) AS 金額合計
+FROM 明細
+GROUP BY 年度, 支店
+ORDER BY 年度, 支店;

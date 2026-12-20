@@ -1,17 +1,22 @@
 # excel-to-access
 
-年度分の大きな Excel（1 つ 23MB ほど、年度で 8〜9GB）から 1 シートだけを抜き出して四半期ごとの CSV にまとめ、
-Access には処理した結果だけを保存するツールです。
+年度分の大きな Excel（1 つ 23MB ほど、年度で 8〜9GB）から 1 シートだけを抜き出して CSV にし、
+**明細を全部 SQLite に入れて**、集計の結果を Excel に出すツールです。
 
 ```
 年度のフォルダ（Excel 約 400 個、8〜9GB）。「過去分」のように何年度分もまとめて渡してもよい
   ↓ 1 シートだけ抜き出す（CPU の数だけ並行。変わっていない Excel は飛ばす）
-output/2025年度/2025年04-06月.csv など 4 つ ＋ schema.ini
-  ↓ Access はリンクで読むだけ（取り込まない）
-Access の結果の表（T_集計 など）だけが増える
+output/年度/Excelごと/明細_1行目/〇〇.xlsx.csv
+  ↓ 見出しの付け替え・番号付け・列そろえ
+output/明細.sqlite の「明細_2025年度」などの表（年度ごとに 1 つ）
+  ↓ 全部の年度をつないだビュー「明細」
+queries/ の .sql を 1 つずつ実行
+  ↓
+output/集計.xlsx（.sql 1 つにつき 1 シート）
 ```
 
-明細を Access に入れないので、Access の 2GB 制限に当たるのは**結果の表の合計**だけです。
+明細は Access ではなく SQLite に入れるので、Access の 2GB 制限には当たりません。
+年度で 10GB ほどなら、全部入れられます。
 
 | 読む人 | ファイル |
 |---|---|
@@ -23,13 +28,13 @@ Access の結果の表（T_集計 など）だけが増える
 
 | ファイル | 中身 |
 |---|---|
-| **`src/constants.py`** | **直すところ。読むシート・列・出力先・Access の場所・速さ** |
-| `src/run.py` | 全体の流れと、Access との件数の突き合わせ |
+| **`src/constants.py`** | **直すところ。読むシート・列・出力先・SQLite の場所・速さ** |
+| `src/run.py` | 全体の流れ |
 | `src/convert.py` | Excel の 1 シート → Excel ごとの CSV |
 | `src/sheet.py` | Excel の 1 シートを速く読む |
-| `src/merge.py` | Excel ごとの CSV → 四半期の CSV と `schema.ini` |
-| `access/YearImport.bas` | Access に入れる VBA |
-| `access/クエリ例.sql` | Access に保存するクエリの見本 |
+| `src/load.py` | Excel ごとの CSV → SQLite の年度ごとの表とビュー「明細」 |
+| `src/report.py` | `queries/` の `.sql` → `集計.xlsx` |
+| `queries/集計.sql.例` | 集計の SQL の見本（`.sql` で終わらないので実行されない） |
 
 ## 開発
 

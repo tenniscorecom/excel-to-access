@@ -1,7 +1,7 @@
-"""src/run.py — 年度の Excel → CSV → Access（結果だけ）の流れ。
+"""src/run.py — 年度の Excel → CSV → SQLite（明細）→ 集計（Excel）の流れ。
 
-年度が何個あっても、Excel の読み取りと四半期の CSV 作りは全部まとめて並行で動かす。
-Access は 1 つのファイルに書くので、年度を 1 つずつ順に処理する。
+Excel の読み取りと CSV 作りは全部の年度をまとめて並行で動かす。
+SQLite は 1 つのファイルに書くので、年度を 1 つずつ順に処理する。
 """
 
 import logging
@@ -10,32 +10,31 @@ from pathlib import Path
 from comken import config
 from comken.exceptions import ComkenError
 from comken.runtime import is_dry_run
-from comken.toolbox.access import AccessDatabase
 
 from src.constants import (
-    ACCESS_BACKUP,
-    ACCESS_PATH,
+    DATABASE_PATH,
     HEADER_ROW,
     LAST_COLUMN_NAMES,
     OUTPUT_FOLDER,
+    QUERY_FOLDER,
     RENAME_COLUMNS,
+    RESULT_PATH,
     SHEET_NAME,
     YEAR_FOLDER_SUFFIX,
 )
 from src.convert import convert_excels
-from src.merge import merge_csvs
+from src.load import create_view, load_years
+from src.report import write_reports
 
 logger = logging.getLogger(__name__)
 
 EXCEL_SUFFIXES = (".xlsx", ".xlsm")
 # Excel で開いている間だけできる「~$」のファイル
 LOCK_FILE_PREFIX = "~$"
-# access/YearImport.bas の入口
-ACCESS_FUNCTION = "ImportYear"
 
 
 def run() -> None:
-    """INPUT_FOLDER の Excel を年度・四半期ごとの CSV にまとめ、Access で処理する。"""
+    """INPUT_FOLDER の Excel を年度ごとの表にして SQLite に入れ、集計を Excel に出す。"""
     # ── 1. 年度ごとに Excel を集める ──
     excels = {
         folder: _find_excels(folder) for folder in _find_year_folders(config.FILES.INPUT_FOLDER)
@@ -43,31 +42,36 @@ def run() -> None:
     for folder, paths in excels.items():
         logger.info("%s の Excel: %d 件", folder.name, len(paths))
     if is_dry_run():
-        logger.info("dry-run のため、CSV と Access には何も書きません")
+        logger.info("dry-run のため、CSV と SQLite には何も書きません")
         return
 
     # ── 2. Excel 1 つにつき CSV を 1 つ作る（全部の年度をまとめて）──
-    # targets: 読む Excel と、書く CSV の組。years: 年度の出力先 → その年度の CSV
+    # targets: 読む Excel と、書く CSV の組。years: 年度の名前 → その年度の CSV
     targets: list[tuple[Path, Path]] = []
-    years: dict[Path, list[Path]] = {}
+    years: dict[str, dict[str, Path]] = {}
     for input_folder, excel_paths in excels.items():
         year_folder = OUTPUT_FOLDER / input_folder.name
         # 読むシートや見出し行を変えたとき、前の設定で作った CSV を使い回さないようフォルダを分ける
         parts_folder = year_folder / "Excelごと" / f"{SHEET_NAME}_{HEADER_ROW}行目"
-        years[year_folder] = [
-            parts_folder / path.relative_to(input_folder).with_suffix(f"{path.suffix}.csv")
-            for path in excel_paths
-        ]
-        targets += zip(excel_paths, years[year_folder], strict=True)
+        for path in excel_paths:
+            # 年度のフォルダから見た Excel の相対パス（表の「元のExcel」列に入れる）
+            relative_path = path.relative_to(input_folder)
+            csv_path = parts_folder / relative_path.with_suffix(f"{path.suffix}.csv")
+            years.setdefault(input_folder.name, {})[relative_path.as_posix()] = csv_path
+            targets.append((path, csv_path))
     convert_excels(targets, SHEET_NAME, HEADER_ROW, LAST_COLUMN_NAMES)
-    # ── 3. 四半期ごとの CSV にまとめる ──
-    row_counts = merge_csvs(years, RENAME_COLUMNS)
 
-    # ── 4. Access で処理し、結果だけを Access に残す ──
-    if ACCESS_PATH is None:
-        logger.info("ACCESS_PATH が None なので、CSV を作るところまでで終わります")
-        return
-    _import_to_access(ACCESS_PATH, row_counts)
+    # ── 3. 年度ごとの表を SQLite に入れる ──
+    load_years(years, RENAME_COLUMNS, DATABASE_PATH)
+
+    # ── 4. 全部の年度をつないだビュー「明細」を作り直す ──
+    create_view(DATABASE_PATH)
+
+    # ── 5. queries/ の SQL を実行して、集計.xlsx に書く ──
+    write_reports(QUERY_FOLDER, RESULT_PATH, DATABASE_PATH)
+
+    size_mb = DATABASE_PATH.stat().st_size // (1024 * 1024)
+    logger.info("SQLite のファイルは %d MB です", size_mb)
 
 
 def _find_year_folders(folder: Path) -> list[Path]:
@@ -108,23 +112,3 @@ def _list_excels(folder: Path) -> list[Path]:
         for path in folder.rglob("*")
         if path.suffix.lower() in EXCEL_SUFFIXES and not path.name.startswith(LOCK_FILE_PREFIX)
     )
-
-
-def _import_to_access(access_path: Path, row_counts: dict[Path, int]) -> None:
-    with AccessDatabase(access_path, local_copy=False, backup=ACCESS_BACKUP) as database:
-        for year_folder, row_count in row_counts.items():
-            year = year_folder.name
-            result = str(database.run_function(ACCESS_FUNCTION, year, str(year_folder)))
-            # 成功なら読んだ行数、失敗ならエラーの文が返る（VBA でエラーのまま止めると、
-            # 見えない Access がダイアログを出して、Python が待ち続けるため）
-            if not result.isdigit():
-                raise ComkenError(f"Access での処理に失敗しました: {year}: {result}")
-            # Access が途中までしか読めていないと、行数が合わない
-            if int(result) != row_count:
-                raise ComkenError(
-                    f"Access が読んだ行数 {result} が、CSV の行数 {row_count} と違います。"
-                    f"Access の「{year}」の結果は正しくないので、使わないでください。"
-                )
-            logger.info("Access で処理しました: %s %d 行", year, row_count)
-    size_mb = access_path.stat().st_size // (1024 * 1024)
-    logger.info("Access のファイルは %d MB です", size_mb)
