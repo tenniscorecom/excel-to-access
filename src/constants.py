@@ -1,6 +1,6 @@
-"""直すところ。読む Excel・場所・速さを変えるときは、このファイルだけを直す。
+"""直すところ。読む Excel・SQL の置き場所・速さを変えるときは、このファイルだけを直す。
 
-実行のたびに変える「どの年度を処理するか」（INPUT_FOLDER）だけは、``config.ini`` にある。
+入力・出力・SQLite の場所は ``config.ini`` にある（PC ごとに置き場所が違うため）。
 """
 
 import os
@@ -33,22 +33,12 @@ RENAME_COLUMNS: dict[str, str | list[str]] = {}
 
 # ━━ 2. 場所 ━━
 
-# CSV の出力先。この下に年度のフォルダができる。1 年度で 10GB ほど空けておく（5 年度なら 50GB）。
-# 共有フォルダではなく、動かす PC の中にする（SQLite に何GBも書くため）
-OUTPUT_FOLDER: Path = project_dir() / "output"
-# 明細を全部入れる SQLite のファイル。Access の 2GB 制限に当たらないので、何年分でも入る。
-# 1 年度の Excel ごとの CSV が 10GB ほど、SQLite も同じくらいになるので、
-# CSV に加えて 1 年度で 10GB ほど空きが要る（output 全体で 1 年度 20GB ほど）。
-# 全部の年度を 1 つの表「明細」に入れる。年度をやり直すときはその年度の行を消すので、
-# 消した行の分だけジャーナル（一時ファイル）が一時的に膨らむ（1 年度で 10GB ほど）。
-# 年度をやり直す間だけ、その分の空きが要る。
-DATABASE_PATH: Path = OUTPUT_FOLDER / "明細.sqlite"
 # 集計の SQL を置くフォルダ。ここにある *.sql を 1 つずつ実行し、集計.xlsx の 1 シートずつになる。
 # SQL はここに置く（Python には書かない）。".sql" で終わらないファイル（見本など）は実行されない
 QUERY_FOLDER: Path = project_dir() / "queries"
-# 集計の結果を書く Excel。queries/ に .sql が 1 つも無ければ作らない。
-# Excel で開いていると書けないので、集計のあとは閉じる
-RESULT_PATH: Path = OUTPUT_FOLDER / "集計.xlsx"
+# 集計の結果を書く Excel の名前。config.ini の OUTPUT_FOLDER の下に書く。
+# queries/ に .sql が 1 つも無ければ作らない。Excel で開いていると書けないので、集計のあとは閉じる
+RESULT_FILE_NAME = "集計.xlsx"
 # 何年度分もまとめて処理するとき、名前がこれで終わるフォルダを 1 年度分とみなす
 YEAR_FOLDER_SUFFIX = "年度"
 

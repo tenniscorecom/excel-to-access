@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 from comken import Config
-from comken.exceptions import ComkenError
+from comken.exceptions import ComkenError, ConfigKeyNotFoundError
 from comken.runtime import dry_run
 from openpyxl import Workbook, load_workbook
 
@@ -53,13 +53,13 @@ def _set_input(monkeypatch: pytest.MonkeyPatch, project: Path, folder: Path) -> 
 @pytest.fixture
 def project(tmp_path, monkeypatch):
     (tmp_path / "config.ini").write_text(
-        "[FILES]\nINPUT_FOLDER = ./input/2025年度\n", encoding="utf-8"
+        "[FILES]\n"
+        "INPUT_FOLDER = ./input/2025年度\n"
+        "OUTPUT_FOLDER = ./output\n"
+        "DATABASE_PATH = ./output/明細.sqlite\n",
+        encoding="utf-8",
     )
-    output = tmp_path / "output"
-    monkeypatch.setattr(run, "OUTPUT_FOLDER", output)
-    monkeypatch.setattr(run, "DATABASE_PATH", output / "明細.sqlite")
     monkeypatch.setattr(run, "QUERY_FOLDER", tmp_path / "queries")
-    monkeypatch.setattr(run, "RESULT_PATH", output / "集計.xlsx")
     monkeypatch.setattr(run, "LAST_COLUMN_NAMES", ["金額", "金額（税込）"])
     monkeypatch.setattr(run, "RENAME_COLUMNS", {"番号": "受付番号"})
     monkeypatch.setattr(run, "config", Config(tmp_path / "config.ini"))
@@ -287,3 +287,36 @@ class TestRun:
         workbook = load_workbook(project / "output/集計.xlsx")
         rows = list(workbook["集計"].values)
         assert rows == [("年度", "合計"), ("2025年度", 100)]
+
+    def test_missing_output_folder_stops(self, project, monkeypatch):
+        """config.ini に OUTPUT_FOLDER が無いと、comken の設定エラーで止まる。"""
+        folder = project / "input/2025年度"
+        _make_excel(folder / "a.xlsx", [["001", DAY, 100]])
+        path = project / "出力先無し.ini"
+        path.write_text("[FILES]\nINPUT_FOLDER = ./input/2025年度\n", encoding="utf-8")
+        monkeypatch.setattr(run, "config", Config(path))
+
+        with pytest.raises(ConfigKeyNotFoundError, match="OUTPUT_FOLDER"):
+            run.run()
+
+    def test_database_path_outside_output_folder(self, project, monkeypatch):
+        """DATABASE_PATH を OUTPUT_FOLDER の外にしても、そこに SQLite ができる。"""
+        folder = project / "input/2025年度"
+        _make_excel(folder / "a.xlsx", [["001", DAY, 100]])
+        path = project / "別置き.ini"
+        path.write_text(
+            "[FILES]\n"
+            "INPUT_FOLDER = ./input/2025年度\n"
+            "OUTPUT_FOLDER = ./output\n"
+            "DATABASE_PATH = ./database/明細.sqlite\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(run, "config", Config(path))
+
+        run.run()
+
+        database = project / "database/明細.sqlite"
+        assert database.exists()
+        assert [row["受付番号"] for row in _read_rows(database, "明細")] == ["001"]
+        # CSV は OUTPUT_FOLDER の中、SQLite は DATABASE_PATH の場所
+        assert not (project / "output/明細.sqlite").exists()

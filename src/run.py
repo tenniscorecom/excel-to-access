@@ -12,13 +12,11 @@ from comken.exceptions import ComkenError
 from comken.runtime import is_dry_run
 
 from src.constants import (
-    DATABASE_PATH,
     HEADER_ROW,
     LAST_COLUMN_NAMES,
-    OUTPUT_FOLDER,
     QUERY_FOLDER,
     RENAME_COLUMNS,
-    RESULT_PATH,
+    RESULT_FILE_NAME,
     SHEET_NAME,
     YEAR_FOLDER_SUFFIX,
 )
@@ -45,12 +43,16 @@ def run() -> None:
         logger.info("dry-run のため、CSV と SQLite には何も書きません")
         return
 
+    # 出力先と SQLite の場所は config.ini で決める（PC ごとに違うため）
+    output_folder = config.FILES.OUTPUT_FOLDER
+    database_path = config.FILES.DATABASE_PATH
+
     # ── 2. Excel 1 つにつき CSV を 1 つ作る（全部の年度をまとめて）──
     # targets: 読む Excel と、書く CSV の組。years: 年度の名前 → その年度の CSV
     targets: list[tuple[Path, Path]] = []
     years: dict[str, dict[str, Path]] = {}
     for input_folder, excel_paths in excels.items():
-        year_folder = OUTPUT_FOLDER / input_folder.name
+        year_folder = output_folder / input_folder.name
         # 読むシートや見出し行を変えたとき、前の設定で作った CSV を使い回さないようフォルダを分ける
         parts_folder = year_folder / "Excelごと" / f"{SHEET_NAME}_{HEADER_ROW}行目"
         for path in excel_paths:
@@ -62,12 +64,12 @@ def run() -> None:
     convert_excels(targets, SHEET_NAME, HEADER_ROW, LAST_COLUMN_NAMES)
 
     # ── 3. 表「明細」に年度ごとの行を入れる ──
-    load_years(years, RENAME_COLUMNS, DATABASE_PATH)
+    load_years(years, RENAME_COLUMNS, database_path)
 
     # ── 4. queries/ の SQL を実行して、集計.xlsx に書く ──
-    write_reports(QUERY_FOLDER, RESULT_PATH, DATABASE_PATH)
+    write_reports(QUERY_FOLDER, output_folder / RESULT_FILE_NAME, database_path)
 
-    size_mb = DATABASE_PATH.stat().st_size // (1024 * 1024)
+    size_mb = database_path.stat().st_size // (1024 * 1024)
     logger.info("SQLite のファイルは %d MB です", size_mb)
 
 
