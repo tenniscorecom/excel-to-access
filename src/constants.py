@@ -1,12 +1,9 @@
-"""直すところ。読む Excel・SQL の置き場所・速さを変えるときは、このファイルだけを直す。
+"""直すところ。読む Excel・速さを変えるときは、このファイルだけを直す。
 
-入力・出力・SQLite の場所は ``config.ini`` にある（PC ごとに置き場所が違うため）。
+ファイルやフォルダの場所は全部 ``config.ini`` にある（PC ごとに置き場所が違うため）。
 """
 
 import os
-from pathlib import Path
-
-from comken.core.files import project_dir
 
 # ━━ 1. 読む Excel ━━
 
@@ -31,14 +28,8 @@ LAST_COLUMN_NAMES = ["パイプライン"]
 # 付け替えずにログで知らせる。書かない同じ見出しは、左から 備考、備考_2、備考_3 になる
 RENAME_COLUMNS: dict[str, str | list[str]] = {}
 
-# ━━ 2. 場所 ━━
+# ━━ 2. 年度のフォルダ ━━
 
-# 集計の SQL を置くフォルダ。ここにある *.sql を 1 つずつ実行し、集計.xlsx の 1 シートずつになる。
-# SQL はここに置く（Python には書かない）。".sql" で終わらないファイル（見本など）は実行されない
-QUERY_FOLDER: Path = project_dir() / "queries"
-# 集計の結果を書く Excel の名前。config.ini の OUTPUT_FOLDER の下に書く。
-# queries/ に .sql が 1 つも無ければ作らない。Excel で開いていると書けないので、集計のあとは閉じる
-RESULT_FILE_NAME = "集計.xlsx"
 # 何年度分もまとめて処理するとき、名前がこれで終わるフォルダを 1 年度分とみなす
 YEAR_FOLDER_SUFFIX = "年度"
 

@@ -56,10 +56,11 @@ def project(tmp_path, monkeypatch):
         "[FILES]\n"
         "INPUT_FOLDER = ./input/2025年度\n"
         "OUTPUT_FOLDER = ./output\n"
-        "DATABASE_PATH = ./output/明細.sqlite\n",
+        "DATABASE_PATH = ./output/明細.sqlite\n"
+        "QUERY_FOLDER = ./queries\n"
+        "RESULT_PATH = ./output/集計.xlsx\n",
         encoding="utf-8",
     )
-    monkeypatch.setattr(run, "QUERY_FOLDER", tmp_path / "queries")
     monkeypatch.setattr(run, "LAST_COLUMN_NAMES", ["金額", "金額（税込）"])
     monkeypatch.setattr(run, "RENAME_COLUMNS", {"番号": "受付番号"})
     monkeypatch.setattr(run, "config", Config(tmp_path / "config.ini"))
@@ -308,7 +309,9 @@ class TestRun:
             "[FILES]\n"
             "INPUT_FOLDER = ./input/2025年度\n"
             "OUTPUT_FOLDER = ./output\n"
-            "DATABASE_PATH = ./database/明細.sqlite\n",
+            "DATABASE_PATH = ./database/明細.sqlite\n"
+            "QUERY_FOLDER = ./queries\n"
+            "RESULT_PATH = ./output/集計.xlsx\n",
             encoding="utf-8",
         )
         monkeypatch.setattr(run, "config", Config(path))
@@ -320,3 +323,32 @@ class TestRun:
         assert [row["受付番号"] for row in _read_rows(database, "明細")] == ["001"]
         # CSV は OUTPUT_FOLDER の中、SQLite は DATABASE_PATH の場所
         assert not (project / "output/明細.sqlite").exists()
+
+    def test_result_path_outside_output_folder(self, project, monkeypatch):
+        """RESULT_PATH を OUTPUT_FOLDER の外にしても、そこに集計の Excel ができる。"""
+        folder = project / "input/2025年度"
+        _make_excel(folder / "a.xlsx", [["001", DAY, 100]])
+        queries = project / "queries"
+        queries.mkdir(parents=True, exist_ok=True)
+        (queries / "集計.sql").write_text(
+            "SELECT 年度, SUM(CAST(金額 AS INTEGER)) AS 合計 FROM 明細 GROUP BY 年度",
+            encoding="utf-8",
+        )
+        path = project / "別置き.ini"
+        path.write_text(
+            "[FILES]\n"
+            "INPUT_FOLDER = ./input/2025年度\n"
+            "OUTPUT_FOLDER = ./output\n"
+            "DATABASE_PATH = ./output/明細.sqlite\n"
+            "QUERY_FOLDER = ./queries\n"
+            "RESULT_PATH = ./report/集計.xlsx\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(run, "config", Config(path))
+
+        run.run()
+
+        workbook = load_workbook(project / "report/集計.xlsx")
+        assert list(workbook["集計"].values) == [("年度", "合計"), ("2025年度", 100)]
+        # CSV は OUTPUT_FOLDER の中、集計の Excel は RESULT_PATH の場所
+        assert not (project / "output/集計.xlsx").exists()

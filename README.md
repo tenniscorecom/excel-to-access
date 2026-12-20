@@ -27,8 +27,8 @@ output/集計.xlsx（.sql 1 つにつき 1 シート）
 
 | ファイル | 中身 |
 |---|---|
-| **`config.ini`** | **入力・出力・SQLite の場所（PC ごとに違うため）** |
-| **`src/constants.py`** | **直すところ。読むシート・列・SQL の置き場所・速さ** |
+| **`config.ini`** | **入力・出力・SQLite・集計の SQL と Excel の場所（PC ごとに違うため）** |
+| **`src/constants.py`** | **直すところ。読むシート・列・速さ** |
 | `src/run.py` | 全体の流れ |
 | `src/convert.py` | Excel の 1 シート → Excel ごとの CSV |
 | `src/sheet.py` | Excel の 1 シートを速く読む |

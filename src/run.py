@@ -14,9 +14,7 @@ from comken.runtime import is_dry_run
 from src.constants import (
     HEADER_ROW,
     LAST_COLUMN_NAMES,
-    QUERY_FOLDER,
     RENAME_COLUMNS,
-    RESULT_FILE_NAME,
     SHEET_NAME,
     YEAR_FOLDER_SUFFIX,
 )
@@ -43,9 +41,11 @@ def run() -> None:
         logger.info("dry-run のため、CSV と SQLite には何も書きません")
         return
 
-    # 出力先と SQLite の場所は config.ini で決める（PC ごとに違うため）
+    # 出力先・SQLite・集計の場所は config.ini で決める（PC ごとに違うため）
     output_folder = config.FILES.OUTPUT_FOLDER
     database_path = config.FILES.DATABASE_PATH
+    query_folder = config.FILES.QUERY_FOLDER
+    result_path = config.FILES.RESULT_PATH
 
     # ── 2. Excel 1 つにつき CSV を 1 つ作る（全部の年度をまとめて）──
     # targets: 読む Excel と、書く CSV の組。years: 年度の名前 → その年度の CSV
@@ -66,8 +66,8 @@ def run() -> None:
     # ── 3. 表「明細」に年度ごとの行を入れる ──
     load_years(years, RENAME_COLUMNS, database_path)
 
-    # ── 4. queries/ の SQL を実行して、集計.xlsx に書く ──
-    write_reports(QUERY_FOLDER, output_folder / RESULT_FILE_NAME, database_path)
+    # ── 4. QUERY_FOLDER の SQL を実行して、集計の Excel に書く ──
+    write_reports(query_folder, result_path, database_path)
 
     size_mb = database_path.stat().st_size // (1024 * 1024)
     logger.info("SQLite のファイルは %d MB です", size_mb)
