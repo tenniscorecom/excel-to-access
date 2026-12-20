@@ -13,6 +13,7 @@ from comken.runtime import is_dry_run
 from comken.toolbox.access import AccessDatabase
 
 from src.constants import (
+    ACCESS_BACKUP,
     ACCESS_PATH,
     HEADER_ROW,
     LAST_COLUMN_NAMES,
@@ -110,7 +111,7 @@ def _list_excels(folder: Path) -> list[Path]:
 
 
 def _import_to_access(access_path: Path, row_counts: dict[Path, int]) -> None:
-    with AccessDatabase(access_path, local_copy=False) as database:
+    with AccessDatabase(access_path, local_copy=False, backup=ACCESS_BACKUP) as database:
         for year_folder, row_count in row_counts.items():
             year = year_folder.name
             result = str(database.run_function(ACCESS_FUNCTION, year, str(year_folder)))

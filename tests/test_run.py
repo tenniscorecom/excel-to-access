@@ -35,10 +35,12 @@ class _FakeAccess:
 
     result: str | None = None
     calls: list[tuple[str, str]]
+    backups: list[bool]
 
-    def __init__(self, path: Path, local_copy: bool) -> None:
+    def __init__(self, path: Path, local_copy: bool, backup: bool) -> None:
         # 一時コピーを開くと、結果が元の Access に残らない
         assert local_copy is False
+        type(self).backups.append(backup)
 
     def __enter__(self) -> "_FakeAccess":
         return self
@@ -89,6 +91,7 @@ def project(tmp_path, monkeypatch):
     monkeypatch.setattr(run, "config", Config(tmp_path / "config.ini"))
     monkeypatch.setattr(run, "AccessDatabase", _FakeAccess)
     monkeypatch.setattr(_FakeAccess, "calls", [], raising=False)
+    monkeypatch.setattr(_FakeAccess, "backups", [], raising=False)
     monkeypatch.setattr(_FakeAccess, "result", None)
     return tmp_path
 
@@ -240,6 +243,23 @@ class TestRun:
 
         assert not (project / "output").exists()
         assert _FakeAccess.calls == []
+
+    def test_access_backup_is_off_by_default(self, project):
+        """ACCESS_BACKUP が False のときは、Access にそのまま渡す。"""
+        _make_excel(project / "input/2025年度/a.xlsx", [["001", DAY, 100]])
+
+        run.run()
+
+        assert _FakeAccess.backups == [False]
+
+    def test_access_backup_follows_constant(self, project, monkeypatch):
+        """ACCESS_BACKUP を True にすると、その値が Access に渡る。"""
+        _make_excel(project / "input/2025年度/a.xlsx", [["001", DAY, 100]])
+        monkeypatch.setattr(run, "ACCESS_BACKUP", True)
+
+        run.run()
+
+        assert _FakeAccess.backups == [True]
 
 
 def _merge(

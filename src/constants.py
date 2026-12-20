@@ -39,6 +39,11 @@ OUTPUT_FOLDER: Path = project_dir() / "output"
 # 結果をためる Access。書き方の例: Path(r"C:\作業\結果.accdb")
 # None にすると、CSV を作るところまでで終わる
 ACCESS_PATH: Path | None = None
+# True にすると、処理の前に Access と同じ場所の backup フォルダへ Access のファイルを丸ごと写す。
+# 控えは 1 つだけ残し、前回から変わっていなければ写さない。
+# Access と同じ大きさの空きが要る。False のときは控えを取らないので、処理の途中で落ちて
+# Access が壊れたら、CSV から作り直す（もう一度 実行.bat を動かす）。
+ACCESS_BACKUP = False
 # 何年度分もまとめて処理するとき、名前がこれで終わるフォルダを 1 年度分とみなす
 YEAR_FOLDER_SUFFIX = "年度"
 
