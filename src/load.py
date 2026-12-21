@@ -11,6 +11,7 @@ Excel は CPU の数だけ並行して読み、日付の順に 1 日 1 トラン
 import hashlib
 import json
 import logging
+import os
 import sqlite3
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
@@ -30,7 +31,6 @@ from src.columns import (
     YEAR_COLUMN,
     prepare_header,
 )
-from src.constants import WORKER_COUNT
 from src.sheet import read_table
 
 logger = logging.getLogger(__name__)
@@ -52,6 +52,9 @@ DATE_FORMAT = "%Y-%m-%d"
 # SQLite の 1 つの表に置ける列数
 MAX_COLUMNS = 2000
 # 先読みするファイル数（読んだ内容をメモリに持ち続けないため）
+# 同時に動かす本数。CPU の数より増やしても速くならない。メモリは 1 本で 200MB ほど使うので、
+# 8GB の PC でも動くよう 16 本までにする。ほかの作業が重くなるときは 4 などに減らす
+WORKER_COUNT = min(os.cpu_count() or 1, 16)
 READ_AHEAD_FILES = WORKER_COUNT * 2
 
 
@@ -513,7 +516,7 @@ def _check_renamed(
     raise ComkenError(
         f"RENAME_COLUMNS に書いた見出し{listed}が、どの Excel にもありません。\n"
         "（読み込んだ Excel の見出しと比べました）\n"
-        "対処: src/constants.py の RENAME_COLUMNS を、Excel の見出しと同じ文字にしてください。"
+        "対処: src/run.py の RENAME_COLUMNS を、Excel の見出しと同じ文字にしてください。"
     )
 
 

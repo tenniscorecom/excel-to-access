@@ -98,7 +98,7 @@ def _check_blank_names(names: Sequence[str], source_name: str) -> None:
     raise ComkenError(
         "見出しが空の列があります。\n"
         f"{source_name}: {', '.join(blanks)} 列\n"
-        '対処: src/constants.py の RENAME_COLUMNS に、\'"": "付けたい名前"\' のように'
+        '対処: src/run.py の RENAME_COLUMNS に、\'"": "付けたい名前"\' のように'
         "書いて名前を付けてください。"
     )
 
@@ -110,5 +110,5 @@ def _check_fixed_names(names: Sequence[str], source_name: str) -> None:
         return
     raise ComkenError(
         f"{source_name} の見出しに {found} があります。\n"
-        "対処: src/constants.py の RENAME_COLUMNS で、名前を変えてください。"
+        "対処: src/run.py の RENAME_COLUMNS で、名前を変えてください。"
     )

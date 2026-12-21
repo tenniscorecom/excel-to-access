@@ -29,10 +29,10 @@
 | tables/ の SQL が動きませんでした: … | `tables/` の `.sql` の書き方が間違っている | メッセージに出た sqlite3 の文言を見て SQL を直す |
 | 集計を書き込めませんでした: … | `集計.xlsx` を Excel で開いている | `集計.xlsx` を閉じて、もう一度実行する |
 | … に入れた行数 … が、その日の全行数 … と違います | SQLite に入れられた行が足りない | 結果は使わない。Excel を確かめてから、もう一度実行する |
-| 最後の列の見出し … がありません | その Excel だけ見出しの言い方が違うか、見出しの行が違う | Excel を開いて見出しを確かめ、`src/constants.py` の `LAST_COLUMN_NAMES` に書き足す |
+| 最後の列の見出し … がありません | その Excel だけ見出しの言い方が違うか、見出しの行が違う | Excel を開いて見出しを確かめ、`config.ini` の `[EXCEL]` の `LAST_COLUMN_NAMES` に書き足す |
 | 見出しが空の列があります | 最後の列までの間に、見出しの無い列がある | `RENAME_COLUMNS` に `"": "付けたい名前"` のように書く |
 | の見出しに … があります | Excel の見出しが `年度`・`初日`・`終了日`・`初出のExcel`・`行の指紋` のどれかと同じ | `RENAME_COLUMNS` で別の名前に変える（表が使う名前なので、そのままでは表を作れない） |
-| RENAME_COLUMNS に書いた見出し … が、どの Excel にもありません | 左側の「今の見出し」が Excel と違う | Excel を開いて見出しを確かめ、`src/constants.py` を直す |
+| RENAME_COLUMNS に書いた見出し … が、どの Excel にもありません | 左側の「今の見出し」が Excel と違う | Excel を開いて見出しを確かめ、`src/run.py` の `RENAME_COLUMNS` を直す |
 | 対象日の書き方が違います: … | `config.ini` の `TARGET_DATES` が `YYYY-MM-DD` でない | `config.ini` の `[REPORT]` の `TARGET_DATES` を `2026-11-15` のような形にする |
 | tables/ の表の名前「…」は使えません | 本物の表（`明細`・`取込記録`・`対象日の明細`）と名前がぶつかる | `tables/` のファイル名を、`明細` などで始まらない名前に直す |
 | config.ini に [REPORT] の節がありません | `config.ini` に `[REPORT]` が無い | メッセージのとおり `[REPORT]` と `TARGET_DATES` を書き足す |
@@ -130,6 +130,7 @@
 | `SalesforceAuthError` | Salesforce にログインできない | 表示された確認項目を上から順に見る。それでも直らなければ管理者へ連絡する |
 | `SalesforceRequestError` | Salesforce が処理を断った | 表示されたメッセージをそのまま添えて管理者へ連絡する（権限か項目名の問題が多い） |
 | `SalesforceInsertError` | まとめて作ったレコードの一部が作れなかった | メッセージに出た行の値を直し、失敗した行だけをもう一度作る（作れた行を作り直すと二重になる） |
+| `SalesforceInsertStoppedError` | まとめて作る途中で止まった（送った回が断られた・返事が来なかった） | maybe_created が True の回は、送り直す前に Salesforce で作成済みかを確かめる（送り直すと二重になる）。False の回と、送っていない行は、原因を直して作り直す |
 | `SalesforceReportTruncatedError` | レポートが上限の 2000 行で切れた（**全件ではない**） | 期間を狭めて何回かに分けて実行する。1回で全部必要なら管理者へ連絡する |
 | `SalesforceReportFormatError` | 対応外形式、または明細の列が無いレポートで止めた | レポート形式を ``TABULAR`` / ``SUMMARY`` / ``MATRIX`` のいずれかに変えるか、SOQL（``query``）で取得してください。集計だけで明細が無いレポートのときは、SOQL で組み立て直すか、レポート定義に明細列を足してもらうかを管理者に相談してください |
 | `SalesforceReportAccessDeniedError` | レポート API（Analytics API）への権限が無い（HTTP 401 / 403） | Salesforce 管理者に、refresh_token を発行したユーザーについて次を確認してもらってください:1. Profile / Permission Set に「API Enabled」権限があるか2. 対象のレポート・レポートフォルダへのアクセス権があるか3. 組織の Edition・ライセンスが Reports and Dashboards REST APIに対応しているか（一部の制限ライセンスでは使えない） |

@@ -107,7 +107,7 @@ def _count_columns(header: Sequence[object], last_names: Sequence[str]) -> int:
             return number
     raise ComkenError(
         f"最後の列の見出し {list(last_names)} がありません。この Excel での見出しを、"
-        "src/constants.py の LAST_COLUMN_NAMES に書き足してください。"
+        "config.ini の [EXCEL] LAST_COLUMN_NAMES に書き足してください。"
     )
 
 

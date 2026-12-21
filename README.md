@@ -46,12 +46,11 @@ Python から直接なら `python main.py load` / `python main.py report` です
 
 | ファイル | 中身 |
 |---|---|
-| **`config.ini`** | **入力・SQLite・集計の SQL と Excel・対象日の場所（PC ごとに違うため）** |
-| **`src/constants.py`** | **直すところ。読むシート・列・速さ** |
-| `src/run.py` | 2 つの工程（SQLite に入れる・集計する） |
+| **`config.ini`** | **直すところ。入力・SQLite・集計の SQL と Excel の場所、読むシート・見出しの行・最後の列、対象日** |
+| `src/run.py` | 2 つの工程（SQLite に入れる・集計する）。先頭に見出しの付け替え（`RENAME_COLUMNS`） |
 | `src/sheet.py` | Excel の 1 シートを速く読む |
 | `src/columns.py` | Excel の見出しを、付け替え・番号付け・検査まで終える |
-| `src/load.py` | Excel → SQLite の表「明細」（行の有効期間を持つ） |
+| `src/load.py` | Excel → SQLite の表「明細」（行の有効期間を持つ）。先頭に同時に動かす本数（`WORKER_COUNT`） |
 | `src/report.py` | 対象日ごとの全件 → 集計の Excel |
 | `queries/集計.sql.例` | 集計の SQL の見本（`.sql` で終わらないので実行されない） |
 | `tables/01_判定.sql.例` | 判定の列を足した表の SQL の見本（`.sql` で終わらないので実行されない） |

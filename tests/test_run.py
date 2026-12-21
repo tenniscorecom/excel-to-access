@@ -23,6 +23,11 @@ CONFIG_TEXT = (
     "TABLE_QUERY_FOLDER = ./tables\n"
     "RESULT_PATH = ./output/集計.xlsx\n"
     "\n"
+    "[EXCEL]\n"
+    "SHEET_NAME = 明細\n"
+    "HEADER_ROW = 1\n"
+    "LAST_COLUMN_NAMES = [金額, 金額（税込）]\n"
+    "\n"
     "[REPORT]\n"
     "TARGET_DATES = [2025-04-01]\n"
 )
@@ -66,7 +71,6 @@ def _write_config(monkeypatch: pytest.MonkeyPatch, project: Path) -> None:
 @pytest.fixture
 def project(tmp_path, monkeypatch):
     _write_config(monkeypatch, tmp_path)
-    monkeypatch.setattr(run, "LAST_COLUMN_NAMES", ["金額", "金額（税込）"])
     return tmp_path
 
 
@@ -358,3 +362,17 @@ class TestMain:
         """知らない工程の指定は、argparse がエラーにする。"""
         with pytest.raises(SystemExit):
             main_module.parse_args(["第四条"])
+
+
+class TestExcelSettings:
+    @pytest.mark.parametrize(
+        ("written", "expected"),
+        [("[金額, 金額（税込）]", ("金額", "金額（税込）")), ("金額", ("金額",))],
+    )
+    def test_last_column_names(self, tmp_path, monkeypatch, written, expected):
+        """[ ] を付けずに 1 つだけ書いても、1 文字ずつに分けず 1 つの名前として読む。"""
+        path = tmp_path / "config.ini"
+        path.write_text(f"[EXCEL]\nLAST_COLUMN_NAMES = {written}\n", encoding="utf-8")
+        monkeypatch.setattr(run, "config", Config(path))
+
+        assert run._last_column_names() == expected

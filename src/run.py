@@ -14,17 +14,26 @@ from comken import config
 from comken.exceptions import ComkenError, ConfigKeyNotFoundError
 from comken.runtime import is_dry_run
 
-from src.constants import (
-    HEADER_ROW,
-    LAST_COLUMN_NAMES,
-    RENAME_COLUMNS,
-    SHEET_NAME,
-    YEAR_FOLDER_SUFFIX,
-)
 from src.load import ReadSettings, load_years
 from src.report import write_reports
 
 logger = logging.getLogger(__name__)
+
+# 読むシートの名前・見出しの行・最後の列の見出しは config.ini の [EXCEL] にある
+
+# 見出しの付け替え（変えると Excel を読み直す）。"今の見出し": "付けたい名前" を 1 行ずつ書く。
+# 同じ見出しが何個もあるときは、左にあるものから順に、付けたい名前を [ ] で並べる。例:
+#   "申請": ["申請（判定）", "申請（日付）"],   ← 1 つ目の「申請」が判定、2 つ目が日付
+#   "備考2": "備考（完了）",                    ← 下の行と名前をそろえると、同じ列にまとまる
+#   "備考完了": "備考（完了）",
+#   "": "メモ",                                 ← 見出しが空の列
+# 見出しで探すので、途中で列が増えてもずれない。
+# [ ] に並べた数と見出しの数が合わない Excel は、どれがどれか分からないので、
+# 付け替えずにログで知らせる。書かない同じ見出しは、左から 備考、備考_2、備考_3 になる
+RENAME_COLUMNS: dict[str, str | list[str]] = {}
+
+# 何年度分もまとめて処理するとき、名前がこれで終わるフォルダを 1 年度分とみなす
+YEAR_FOLDER_SUFFIX = "年度"
 
 EXCEL_SUFFIXES = (".xlsx", ".xlsm")
 # Excel で開いている間だけできる「~$」のファイル
@@ -51,14 +60,21 @@ def load_database(plan: _Plan | None = None) -> None:
         return
     database_path = config.FILES.DATABASE_PATH
     settings = ReadSettings(
-        sheet_name=SHEET_NAME,
-        header_row=HEADER_ROW,
-        last_names=tuple(LAST_COLUMN_NAMES),
+        sheet_name=config.EXCEL.SHEET_NAME,
+        header_row=config.EXCEL.HEADER_ROW,
+        last_names=_last_column_names(),
         rename_columns=dict(RENAME_COLUMNS),
     )
     load_years(plan.years, settings, database_path)
     size_mb = database_path.stat().st_size // (1024 * 1024)
     logger.info("SQLite のファイルは %d MB です", size_mb)
+
+
+def _last_column_names() -> tuple[str, ...]:
+    """[EXCEL] の LAST_COLUMN_NAMES。[ ] を付けずに 1 つだけ書いたときも、1 つの名前として読む。"""
+    names = config.EXCEL.LAST_COLUMN_NAMES
+    # [ ] が無いと文字列のまま来る。そのまま tuple にすると 1 文字ずつに分かれてしまう
+    return (names,) if isinstance(names, str) else tuple(names)
 
 
 def write_report() -> None:
