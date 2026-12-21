@@ -13,6 +13,7 @@ from comken.exceptions import ComkenError, ConfigKeyNotFoundError
 from comken.runtime import dry_run
 from openpyxl import Workbook, load_workbook
 
+import main as main_module
 from src import run
 
 # 右端の 2 列は読まない列（見出しが空・重複）
@@ -32,6 +33,16 @@ def _make_excel(path: Path, rows: list[list[object]], headers: list[str | None] 
     workbook.save(path)
 
 
+def _make_query(folder: Path) -> None:
+    """集計の SQL を 1 つ置く。"""
+    queries = folder / "queries"
+    queries.mkdir(parents=True, exist_ok=True)
+    (queries / "集計.sql").write_text(
+        "SELECT 年度, SUM(CAST(金額 AS INTEGER)) AS 合計 FROM 明細 GROUP BY 年度",
+        encoding="utf-8",
+    )
+
+
 def _read_rows(database_path: Path, name: str) -> list[dict[str, str]]:
     """SQLite の表を全部読み出す。"""
     with closing(sqlite3.connect(database_path)) as connection:
@@ -48,6 +59,33 @@ def _set_input(monkeypatch: pytest.MonkeyPatch, project: Path, folder: Path) -> 
     path = project / name
     path.write_text(text, encoding="utf-8")
     monkeypatch.setattr(run, "config", Config(path))
+
+
+def _set_paths(monkeypatch: pytest.MonkeyPatch, folder: Path) -> None:
+    """指定のフォルダ读写の config.ini を作って、run.config を差し替える。"""
+    path = folder / "config.ini"
+    path.write_text(
+        "[FILES]\n"
+        f"INPUT_FOLDER = {folder / 'input/2025年度'}\n"
+        f"OUTPUT_FOLDER = {folder / 'output'}\n"
+        f"DATABASE_PATH = {folder / 'output/明細.sqlite'}\n"
+        f"QUERY_FOLDER = {folder / 'queries'}\n"
+        f"RESULT_PATH = {folder / 'output/集計.xlsx'}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(run, "config", Config(path))
+
+
+def _record_steps(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """工程の関数を「呼ばれた名を記録するだけ」に差し替える。返すのは記録の入れ物。"""
+    called: list[str] = []
+
+    def record(name: str) -> None:
+        called.append(name)
+
+    for name in ("csv", "load", "report"):
+        monkeypatch.setitem(run.STEPS, name, lambda name=name: record(name))
+    return called
 
 
 @pytest.fixture
@@ -352,3 +390,138 @@ class TestRun:
         assert list(workbook["集計"].values) == [("年度", "合計"), ("2025年度", 100)]
         # CSV は OUTPUT_FOLDER の中、集計の Excel は RESULT_PATH の場所
         assert not (project / "output/集計.xlsx").exists()
+
+
+class TestSteps:
+    """3 つの工程を分けて動かできること。"""
+
+    def test_make_csvs_only_creates_csv(self, project):
+        """csv 工程だけなら、CSV だけができる。"""
+        folder = project / "input/2025年度"
+        _make_excel(folder / "売上_20250401.xlsx", [["001", DAY, 100]])
+        _make_query(project)
+
+        run.make_csvs()
+
+        assert [path.name for path in (project / "output").rglob("*.csv")] == [
+            "売上_20250401.xlsx.csv"
+        ]
+        assert not (project / "output/明細.sqlite").exists()
+        assert not (project / "output/集計.xlsx").exists()
+
+    def test_three_steps_together_are_same_as_run(self, project, monkeypatch):
+        """csv → load → report を順に呼んでも、まとめて動かしたのと同じ結果になる。"""
+        folder = project / "input/2025年度"
+        _make_excel(folder / "売上_20250401.xlsx", [["001", DAY, 100], ["002", DAY, 200]])
+        _make_query(project)
+
+        run.make_csvs()
+        run.load_database()
+        run.write_report()
+        rows = _read_rows(project / "output/明細.sqlite", "明細")
+        values = list(load_workbook(project / "output/集計.xlsx")["集計"].values)
+
+        # 別のフォルダに同じ Excel を置き、まとめて動かした結果を比べる
+        other = project / "まとめて"
+        _make_excel(
+            other / "input/2025年度/売上_20250401.xlsx", [["001", DAY, 100], ["002", DAY, 200]]
+        )
+        _make_query(other)
+        _set_paths(monkeypatch, other)
+
+        run.run()
+
+        assert _read_rows(other / "output/明細.sqlite", "明細") == rows
+        assert list(load_workbook(other / "output/集計.xlsx")["集計"].values) == values
+
+    def test_load_database_stops_when_csv_is_missing(self, project):
+        """CSV が無いのに load 工程を動かすと、名前を出して止まる。"""
+        _make_excel(project / "input/2025年度/売上_20250401.xlsx", [["001", DAY, 100]])
+
+        with pytest.raises(ComkenError) as error:
+            run.load_database()
+
+        assert "売上_20250401.xlsx" in str(error.value)
+        assert "python main.py csv" in str(error.value)
+        assert not (project / "output/明細.sqlite").exists()
+
+    def test_load_database_stops_when_excel_is_newer_than_csv(self, project):
+        """Excel を差し替えた（更新日時が変わった）あと、CSV を作り直さず load すると止まる。"""
+        folder = project / "input/2025年度"
+        _make_excel(folder / "売上_20250401.xlsx", [["001", DAY, 100]])
+        run.make_csvs()
+        # Excel を差し替える（更新日時が変わる）
+        later = (folder / "売上_20250401.xlsx").stat().st_mtime + 10
+        os.utime(folder / "売上_20250401.xlsx", (later, later))
+
+        with pytest.raises(ComkenError, match="古い"):
+            run.load_database()
+
+    def test_write_report_stops_when_database_is_missing(self, project):
+        """SQLite が無いのに report 工程を動かすと、止まる。"""
+        with pytest.raises(ComkenError, match=r"python main\.py load"):
+            run.write_report()
+
+        assert not (project / "output/明細.sqlite").exists()
+
+    def test_write_report_works_without_input_folder(self, project, monkeypatch):
+        """Excel が無くても、SQLite と SQL があれば集計できる。"""
+        database = project / "output/明細.sqlite"
+        database.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(database)) as connection:
+            connection.execute('CREATE TABLE "明細" ("年度" TEXT, "金額" TEXT)')
+            connection.execute(
+                'INSERT INTO "明細" ("年度", "金額") VALUES (?, ?)', ("2025年度", "100")
+            )
+            connection.commit()
+        _make_query(project)
+        # INPUT_FOLDER の無い設定にする（Excel が無い PC でも集計できるように）
+        path = project / "input無し.ini"
+        path.write_text(
+            "[FILES]\n"
+            "OUTPUT_FOLDER = ./output\n"
+            "DATABASE_PATH = ./output/明細.sqlite\n"
+            "QUERY_FOLDER = ./queries\n"
+            "RESULT_PATH = ./output/集計.xlsx\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(run, "config", Config(path))
+
+        run.write_report()
+
+        values = list(load_workbook(project / "output/集計.xlsx")["集計"].values)
+        assert values == [("年度", "合計"), ("2025年度", 100)]
+
+
+class TestMain:
+    """main.py の引数で工程を分けたとき。"""
+
+    def test_steps_are_the_three_functions(self):
+        """STEPS の中身は、3 つの工程の関数。"""
+        assert list(run.STEPS) == ["csv", "load", "report"]
+        assert run.STEPS["csv"] is run.make_csvs
+        assert run.STEPS["load"] is run.load_database
+        assert run.STEPS["report"] is run.write_report
+
+    def test_step_argument_calls_only_that_step(self, monkeypatch):
+        """csv / load / report の引数を渡すと、その工程だけが呼ばれる。"""
+        for step in ("csv", "load", "report"):
+            called = _record_steps(monkeypatch)
+
+            main_module.main(main_module.parse_args([step]).step)
+
+            assert called == [step]
+
+    def test_without_argument_calls_run(self, monkeypatch):
+        """工程の指定が無ければ、3 つを順に動かす（今まで通り）。"""
+        called: list[str] = []
+        monkeypatch.setattr(run, "run", lambda: called.append("全部"))
+
+        main_module.main(main_module.parse_args([]).step)
+
+        assert called == ["全部"]
+
+    def test_unknown_argument_stops(self):
+        """知らない工程の指定は、argparse がエラーにする。"""
+        with pytest.raises(SystemExit):
+            main_module.parse_args(["第四条"])

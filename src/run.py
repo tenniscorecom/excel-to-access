@@ -1,10 +1,14 @@
 """src/run.py — 年度の Excel → CSV → SQLite（明細）→ 集計（Excel）の流れ。
 
+3 つの工程に分けている（`python main.py csv` / `load` / `report`、引数なしなら全部）。
+Excel を読むのは 1 工程目だけなので、集計の SQL を直したときは 3 つ目だけ動かせる。
+
 Excel の読み取りと CSV 作りは全部の年度をまとめて並行で動かす。
 SQLite は 1 つのファイルに書くので、年度を 1 つずつ順に処理する。
 """
 
 import logging
+from dataclasses import dataclass
 from pathlib import Path
 
 from comken import config
@@ -18,7 +22,7 @@ from src.constants import (
     SHEET_NAME,
     YEAR_FOLDER_SUFFIX,
 )
-from src.convert import convert_excels
+from src.convert import convert_excels, find_unconverted
 from src.load import load_years
 from src.report import write_reports
 
@@ -27,50 +31,120 @@ logger = logging.getLogger(__name__)
 EXCEL_SUFFIXES = (".xlsx", ".xlsm")
 # Excel で開いている間だけできる「~$」のファイル
 LOCK_FILE_PREFIX = "~$"
+# 止まったときに Excel の名前を何件まで見せるか
+PREVIEW_COUNT = 5
+
+
+@dataclass(frozen=True)
+class _Plan:
+    """集めた Excel と、書く CSV の対応。
+
+    ``targets`` は（読む Excel, 書く CSV）の組。
+    ``years`` は 年度の名前 → {年度から見た Excel の相対パス: その Excel の CSV}。
+    """
+
+    input_folder: Path
+    targets: list[tuple[Path, Path]]
+    years: dict[str, dict[str, Path]]
+
+
+def make_csvs(plan: _Plan | None = None) -> None:
+    """工程 1: Excel を集めて、Excel ごとの CSV を作る。"""
+    if plan is None:
+        plan = _plan()
+    if is_dry_run():
+        logger.info("dry-run のため、CSV には何も書きません")
+        return
+    convert_excels(plan.targets, SHEET_NAME, HEADER_ROW, LAST_COLUMN_NAMES)
+
+
+def load_database(plan: _Plan | None = None) -> None:
+    """工程 2: Excel ごとの CSV を SQLite の表「明細」に入れる。"""
+    if plan is None:
+        plan = _plan()
+    if is_dry_run():
+        logger.info("dry-run のため、SQLite には何も書きません")
+        return
+    # CSV が揃っていないまま入れると、件数が違う明細になって気づけない
+    _check_csvs_ready(plan)
+    database_path = config.FILES.DATABASE_PATH
+    load_years(plan.years, RENAME_COLUMNS, database_path)
+    size_mb = database_path.stat().st_size // (1024 * 1024)
+    logger.info("SQLite のファイルは %d MB です", size_mb)
+
+
+def write_report() -> None:
+    """工程 3: 集計の SQL を実行して、集計の Excel に書く。"""
+    if is_dry_run():
+        logger.info("dry-run のため、集計の Excel には何も書きません")
+        return
+    database_path = config.FILES.DATABASE_PATH
+    if not database_path.exists():
+        raise ComkenError(
+            f"SQLite がありません: {database_path}\n"
+            "対処: 先に `python main.py load` を動かしてください。"
+        )
+    # 集計だけなら Excel は要らない（Excel が無い PC でも動かせる）
+    write_reports(config.FILES.QUERY_FOLDER, config.FILES.RESULT_PATH, database_path)
 
 
 def run() -> None:
-    """INPUT_FOLDER の Excel を表「明細」に年度ごとの行として入れ、集計を Excel に出す。"""
-    # ── 1. 年度ごとに Excel を集める ──
-    excels = {
-        folder: _find_excels(folder) for folder in _find_year_folders(config.FILES.INPUT_FOLDER)
-    }
+    """3 つの工程を順に動かす（CSV にする → SQLite に入れる → 集計する）。"""
+    # Excel を 2 回探さないよう、計画は 1 回作って 1 工程目と 2 工程目に渡す
+    plan = _plan()
+    make_csvs(plan)
+    load_database(plan)
+    write_report()
+
+
+# 工程の名前 → 呼ぶ関数。main.py から使う（引数なしなら run() が 3 つを順に回す）
+STEPS = {
+    "csv": make_csvs,
+    "load": load_database,
+    "report": write_report,
+}
+
+
+def _plan() -> _Plan:
+    """Excel を集めて、読む Excel と書く CSV の組、年度ごとの CSV の一覧を作る。"""
+    input_folder = config.FILES.INPUT_FOLDER
+    output_folder = config.FILES.OUTPUT_FOLDER
+    excels = {folder: _find_excels(folder) for folder in _find_year_folders(input_folder)}
     for folder, paths in excels.items():
         logger.info("%s の Excel: %d 件", folder.name, len(paths))
-    if is_dry_run():
-        logger.info("dry-run のため、CSV と SQLite には何も書きません")
-        return
 
-    # 出力先・SQLite・集計の場所は config.ini で決める（PC ごとに違うため）
-    output_folder = config.FILES.OUTPUT_FOLDER
-    database_path = config.FILES.DATABASE_PATH
-    query_folder = config.FILES.QUERY_FOLDER
-    result_path = config.FILES.RESULT_PATH
-
-    # ── 2. Excel 1 つにつき CSV を 1 つ作る（全部の年度をまとめて）──
     # targets: 読む Excel と、書く CSV の組。years: 年度の名前 → その年度の CSV
     targets: list[tuple[Path, Path]] = []
     years: dict[str, dict[str, Path]] = {}
-    for input_folder, excel_paths in excels.items():
-        year_folder = output_folder / input_folder.name
+    for year_folder, excel_paths in excels.items():
         # 読むシートや見出し行を変えたとき、前の設定で作った CSV を使い回さないようフォルダを分ける
-        parts_folder = year_folder / "Excelごと" / f"{SHEET_NAME}_{HEADER_ROW}行目"
+        parts_folder = (
+            output_folder / year_folder.name / "Excelごと" / f"{SHEET_NAME}_{HEADER_ROW}行目"
+        )
         for path in excel_paths:
             # 年度のフォルダから見た Excel の相対パス（表の「元のExcel」列に入れる）
-            relative_path = path.relative_to(input_folder)
+            relative_path = path.relative_to(year_folder)
             csv_path = parts_folder / relative_path.with_suffix(f"{path.suffix}.csv")
-            years.setdefault(input_folder.name, {})[relative_path.as_posix()] = csv_path
+            years.setdefault(year_folder.name, {})[relative_path.as_posix()] = csv_path
             targets.append((path, csv_path))
-    convert_excels(targets, SHEET_NAME, HEADER_ROW, LAST_COLUMN_NAMES)
+    return _Plan(input_folder=input_folder, targets=targets, years=years)
 
-    # ── 3. 表「明細」に年度ごとの行を入れる ──
-    load_years(years, RENAME_COLUMNS, database_path)
 
-    # ── 4. QUERY_FOLDER の SQL を実行して、集計の Excel に書く ──
-    write_reports(query_folder, result_path, database_path)
-
-    size_mb = database_path.stat().st_size // (1024 * 1024)
-    logger.info("SQLite のファイルは %d MB です", size_mb)
+def _check_csvs_ready(plan: _Plan) -> None:
+    """CSV が揃っているか確かめる。揃っていなければ Excel の名前を出して止まる。"""
+    unconverted = find_unconverted(plan.targets, LAST_COLUMN_NAMES)
+    if not unconverted:
+        return
+    # Excel は全部 INPUT_FOLDER の中にあるので、フォルダ名からの相対パスで示す
+    names = [path.relative_to(plan.input_folder).as_posix() for path in unconverted]
+    listed = "\n".join(f"  {name}" for name in names[:PREVIEW_COUNT])
+    if len(names) > PREVIEW_COUNT:
+        listed += f"\n  （ほか {len(names) - PREVIEW_COUNT} 件）"
+    raise ComkenError(
+        f"CSV が無い、または古い Excel が {len(names)} 件あります。\n"
+        f"{listed}\n"
+        "対処: 先に `python main.py csv`（または CSVにする.bat）を動かしてください。"
+    )
 
 
 def _find_year_folders(folder: Path) -> list[Path]:

@@ -17,6 +17,24 @@ output/集計.xlsx（.sql 1 つにつき 1 シート）
 明細は Access ではなく SQLite に入れるので、Access の 2GB 制限には当たりません。
 年度で 10GB ほどなら、全部入れられます。
 
+## 3 つの工程を分けて動かす
+
+処理は 3 つに分かれていて、それぞれ単独で動かせます。
+
+| 動かすもの | すること |
+|---|---|
+| `実行.bat` | 全部（今まで通り） |
+| `CSVにする.bat` | Excel → CSV だけ |
+| `SQLiteに入れる.bat` | CSV → SQLite だけ |
+| `集計する.bat` | 集計の SQL → 集計の Excel だけ |
+
+Python から直接なら `python main.py csv` / `python main.py load` / `python main.py report` です。
+引数を書かない `python main.py` は 3 つを順に動かします。
+
+- Excel を読むのは CSV にする工程だけ。集計の SQL を直したときは、集計する工程だけ動かせば足ります
+- CSV にする工程を動かしていないとき（Excel を差し替えたときも同じ）、SQLite に入れる工程は止まります
+- 集計する工程は Excel を読まない。Excel が無い PC でも動きます
+
 | 読む人 | ファイル |
 |---|---|
 | 実行する人 | [docs/使い方.md](docs/使い方.md) |
@@ -29,7 +47,7 @@ output/集計.xlsx（.sql 1 つにつき 1 シート）
 |---|---|
 | **`config.ini`** | **入力・出力・SQLite・集計の SQL と Excel の場所（PC ごとに違うため）** |
 | **`src/constants.py`** | **直すところ。読むシート・列・速さ** |
-| `src/run.py` | 全体の流れ |
+| `src/run.py` | 3 つの工程（CSV にする・SQLite に入れる・集計する） |
 | `src/convert.py` | Excel の 1 シート → Excel ごとの CSV |
 | `src/sheet.py` | Excel の 1 シートを速く読む |
 | `src/load.py` | Excel ごとの CSV → SQLite の表「明細」（全部の年度を 1 つに） |
@@ -43,4 +61,4 @@ python -m ruff check .
 python -m pytest tests
 ```
 
-`PYTHONPATH` に comken の場所が要ります。comken を移したら `実行.bat` と `.vscode/settings.json` の 2 つを直します。
+`PYTHONPATH` に comken の場所が要ります。comken を移したら `launch.bat`（4 つの bat が呼ぶ起動の本体）と `.vscode/settings.json` の 2 つを直します。

@@ -32,9 +32,8 @@ def convert_excels(
 ) -> None:
     """（Excel, 出力する CSV）の組を変換する。読めない Excel があれば、残りを済ませてから止まる。"""
     # 前に移したあと変わっていない Excel を除く
-    waiting = [
-        (excel, csv) for excel, csv in targets if not _is_converted(excel, csv, last_names[0])
-    ]
+    unconverted = set(find_unconverted(targets, last_names))
+    waiting = [(excel, csv) for excel, csv in targets if excel in unconverted]
     logger.info(
         "CSV へ移す Excel: %d 件（変更が無い %d 件は飛ばす）",
         len(waiting),
@@ -66,6 +65,18 @@ def convert_excels(
             + "\n".join(errors)
             + "\n対処: 上の Excel を直して、もう一度実行してください（済んだ分は飛ばします）。"
         )
+
+
+def find_unconverted(
+    targets: Sequence[tuple[Path, Path]],
+    last_names: Sequence[str],
+) -> list[Path]:
+    """まだ CSV になっていない Excel を返す。
+
+    CSV が無い、最後の列の見出しが違う、Excel より古い（更新日時が違う）のときが対象。
+    「CSV が揃っているか」の判断はここにまとめる（csv 工程と load 工程で使い分けるため）。
+    """
+    return [excel for excel, csv in targets if not _is_converted(excel, csv, last_names[0])]
 
 
 def read_header(csv_path: Path) -> list[str]:
