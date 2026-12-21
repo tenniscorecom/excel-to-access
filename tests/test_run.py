@@ -51,6 +51,13 @@ def _read_rows(database_path: Path, name: str) -> list[dict[str, str]]:
     return [dict(row) for row in rows]
 
 
+def _read_rowids(database_path: Path, name: str) -> list[int]:
+    """SQLite の表の行の rowid を、並び順で返す。"""
+    with closing(sqlite3.connect(database_path)) as connection:
+        rows = connection.execute(f'SELECT rowid FROM "{name}"').fetchall()
+    return [row[0] for row in rows]
+
+
 def _set_input(monkeypatch: pytest.MonkeyPatch, project: Path, folder: Path) -> None:
     """Config は同じパスを読み直さないので、呼び出しごとに別のファイルに書く。"""
     text = (project / "config.ini").read_text(encoding="utf-8")
@@ -62,7 +69,7 @@ def _set_input(monkeypatch: pytest.MonkeyPatch, project: Path, folder: Path) -> 
 
 
 def _set_paths(monkeypatch: pytest.MonkeyPatch, folder: Path) -> None:
-    """指定のフォルダ读写の config.ini を作って、run.config を差し替える。"""
+    """指定のフォルダ読み書きの config.ini を作って、run.config を差し替える。"""
     path = folder / "config.ini"
     path.write_text(
         "[FILES]\n"
@@ -280,35 +287,57 @@ class TestRun:
         assert [row["受付番号"] for row in rows] == ["002"]
 
     def test_same_fingerprint_skips_loading(self, project, monkeypatch, caplog):
-        """指紋が同じなら入れ直さない。RENAME_COLUMNS を変えると入れ直す。"""
+        """指紋が同じなら入れ直さない。RENAME_COLUMNS を変えるとそのファイルだけ入れ直す。"""
         caplog.set_level(logging.INFO)
         folder = project / "input/2025年度"
         _make_excel(folder / "売上_20250401.xlsx", [["001", DAY, 100]])
         database = project / "output/明細.sqlite"
         run.run()
-        # 入れ直さなかったときの目印を入れる
-        with closing(sqlite3.connect(database)) as connection:
-            connection.execute(
-                'INSERT INTO "明細" ("年度", "ファイルの日付", "元のExcel") VALUES (?, ?, ?)',
-                ("2025年度", "", "目印"),
-            )
-            connection.commit()
+        before = _read_rowids(database, "明細")
 
         run.run()
 
-        assert "変わっていないので入れ直しません" in caplog.text
-        assert [row["元のExcel"] for row in _read_rows(database, "明細")] == [
-            "売上_20250401.xlsx",
-            "目印",
-        ]
+        assert "変わらず 1 件" in caplog.text
+        # 入れ直さないので、行も rowid も変わらない
+        assert _read_rowids(database, "明細") == before
 
-        # 見出しが変わると指紋も変わるので、入れ直す（目印は消える）
+        # 見出しが変わると指紋も変わるので、入れ直す
         monkeypatch.setattr(run, "RENAME_COLUMNS", {"番号": "受付番号2"})
         run.run()
 
         rows = _read_rows(database, "明細")
         assert [row["元のExcel"] for row in rows] == ["売上_20250401.xlsx"]
         assert "受付番号2" in rows[0]
+
+    def test_added_excel_only_adds_its_rows(self, project):
+        """毎日 Excel を足したとき、そのファイルの行だけが増えて、ほかの行は消えない。"""
+        folder = project / "input/2025年度"
+        _make_excel(folder / "a.xlsx", [["001", DAY, 100]])
+        run.run()
+        database = project / "output/明細.sqlite"
+        before = _read_rowids(database, "明細")
+
+        _make_excel(folder / "b.xlsx", [["002", DAY, 200]])
+        run.run()
+
+        rows = _read_rows(database, "明細")
+        assert [row["受付番号"] for row in rows] == ["001", "002"]
+        # 前のファイルの行は DELETE されていない（rowid も同じまま）
+        assert _read_rowids(database, "明細")[0] == before[0]
+
+    def test_deleted_excel_removes_its_rows(self, project):
+        """フォルダから消した Excel の行は、明細からも消える。"""
+        folder = project / "input/2025年度"
+        _make_excel(folder / "a.xlsx", [["001", DAY, 100]])
+        _make_excel(folder / "b.xlsx", [["002", DAY, 200]])
+        run.run()
+        database = project / "output/明細.sqlite"
+
+        (folder / "b.xlsx").unlink()
+        run.run()
+
+        rows = _read_rows(database, "明細")
+        assert [row["受付番号"] for row in rows] == ["001"]
 
     def test_writes_aggregate_from_the_detail_table(self, project):
         """集計の SQL（FROM 明細）が今まで通り集計.xlsx になる。"""

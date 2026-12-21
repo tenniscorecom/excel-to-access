@@ -15,7 +15,8 @@ INPUT_FOLDER = ./input/2025年度
 ; 1 年度で 10GB ほど空けておく。共有フォルダではなく、動かす PC の中にする
 OUTPUT_FOLDER = ./output
 ; 明細を全部入れる SQLite のファイル。何年分でも 1 つのファイルに入る（1 年度で 10GB ほど）。
-; 年度をやり直す間だけ、もう 1 年度分の空きが一時的に要る
+; 増えた・変わった・消えた Excel の分だけ直す。年度ごとに入れ直すので、
+; 1 年度分（10GB ほど）の空きを一時的に要ることはない
 DATABASE_PATH = ./output/明細.sqlite
 ; 集計の SQL（.sql）を置くフォルダ。中の .sql を 1 つずつ実行し、集計の Excel の 1 シートずつになる
 QUERY_FOLDER = ./queries
