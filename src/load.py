@@ -1,86 +1,524 @@
-"""src/load.py — Excel ごとの CSV を SQLite の表「明細」に入れる。
+"""src/load.py — Excel を SQLite の表「明細」に入れる。
 
-Access には明細を入れられなくなった（2GB の制限）ので、明細は全部 SQLite に入れる。
-全部の年度を 1 つの表「明細」に入れて、年度は「年度」列で見分ける。
-同じ年度でも、Excel 1 ファイルごとに指紋を見て、増えた・変わった・消えたものだけ直す。
+明細は「行の有効期間」で持つ。1 行 = 「全く同じ中身の行が、初日から、終了日の前日まで毎日あった」。
+初日はその行が最初に出た日、終了日はその行が初めて無くなった日（その日は含まない）。
+「ある日 D の全件」= 初日 <= D かつ（終了日が空、または D < 終了日）。
+
+Excel は CPU の数だけ並行して読み、日付の順に 1 日 1 トランザクションで入れる。
+途中で止まっても、その日までは入ったまま。直して動かし直せば続きから入る。
 """
 
-import csv
 import hashlib
 import json
 import logging
 import sqlite3
-from collections.abc import Iterator, Mapping, Sequence
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from concurrent.futures import Future, ProcessPoolExecutor
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from comken.core.dates import date_in_name
 from comken.exceptions import ComkenError
-from openpyxl.utils import get_column_letter
 
-from src.convert import CSV_ENCODING, read_header
-from src.sheet import normalize_name
+from src.columns import (
+    FIRST_DAY_COLUMN,
+    FIXED_COLUMNS,
+    LAST_DAY_COLUMN,
+    ROW_FINGERPRINT_COLUMN,
+    YEAR_COLUMN,
+    prepare_header,
+)
+from src.constants import WORKER_COUNT
+from src.sheet import read_table
 
 logger = logging.getLogger(__name__)
 
-# 明細を入れる表の名前。全部の年度をこの 1 つの表に入れて、年度列で見分ける
+# 明細を入れる表の名前
 TABLE_NAME = "明細"
-# 年度の索引の名前。年度と Excel を探す・消すときに全行を読まずに済むように作る
-INDEX_NAME = "明細_年度_元のExcel"
-# どの Excel をどこまで入れたかを残す表
+# どの日まで入れたかを残す表
 RECORD_TABLE = "取込記録"
-# 年度を見る列の名前。年度を消したり数えたりするときの目印に使う
-YEAR_COLUMN = "年度"
-# 元の Excel を見る列の名前。1 ファイルずつ入れるので、明細と取込記録を突き合わせる目印にする
-EXCEL_COLUMN = "元のExcel"
-# 指紋をしまう列の名前。入れ直さなくてよいか判断する目印にする
+# 年度の索引の名前。その年の今ある行を探すときの索引
+INDEX_NAME = "明細_年度_終了日_行の指紋"
+# 作り直し_BEGIN する日の索引の名前
+FIRST_DAY_INDEX_NAME = "明細_初日"
+# 取込記録の列の名前
+DATE_COLUMN = "日付"
 FINGERPRINT_COLUMN = "指紋"
-# 行数をしまう列の名前。何行入れたかを記録する
 ROW_COUNT_COLUMN = "行数"
-# 表の最初に足す列。年度・ファイルの日付・元のExcel
-FIXED_COLUMNS = (YEAR_COLUMN, "ファイルの日付", EXCEL_COLUMN)
-# SQLite の 1 つの表に置ける列数（SQLite の既定の上限。先頭の 3 列も含む）
-MAX_COLUMNS = 2000
-# 1 回に入れる行数。まとめて入れるほど SQLite への書き込みが速い
-INSERT_BATCH_SIZE = 10_000
-# ファイルの日付の書き方
+# 日付の書き方
 DATE_FORMAT = "%Y-%m-%d"
+# SQLite の 1 つの表に置ける列数
+MAX_COLUMNS = 2000
+# 先読みするファイル数（読んだ内容をメモリに持ち続けないため）
+READ_AHEAD_FILES = WORKER_COUNT * 2
 
 
 @dataclass(frozen=True)
-class _FileRecord:
-    """取込記録の 1 行（Excel 1 ファイル分）。"""
+class ReadSettings:
+    """Excel の読み方の設定。指紋に入れて、変わったら作り直す。"""
 
-    fingerprint: str
-    row_count: int
+    sheet_name: str
+    header_row: int
+    last_names: tuple[str, ...]
+    rename_columns: dict[str, str | list[str]]
+
+
+@dataclass(frozen=True)
+class _ExcelFile:
+    """その年の 1 つの Excel。"""
+
+    relative_path: str
+    path: Path
+    date: str
+    size: int
+    mtime_ns: int
+
+
+@dataclass(frozen=True)
+class _ReadTask:
+    """並行して読む Excel 1 個。"""
+
+    relative_path: str
+    path: Path
+    sheet_name: str
+    header_row: int
+    last_names: tuple[str, ...]
+    rename_columns: dict[str, str | list[str]]
+
+
+@dataclass(frozen=True)
+class _ReadResult:
+    """Excel 1 個を読んだ結果。読めなかったときは reason に理由が入る。"""
+
+    relative_path: str
+    header: list[str] = field(default_factory=list)
+    rows: list[list[str]] = field(default_factory=list)
+    renamed: list[str] = field(default_factory=list)
+    reason: str | None = None
+
+
+@dataclass
+class _DayRow:
+    """その日の 1 行。どの Excel から来たかも一緒に持つ。"""
+
+    relative_path: str
+    header: list[str]
+    values: list[str]
 
 
 def load_years(
     years: Mapping[str, Mapping[str, Path]],
-    rename_columns: Mapping[str, str | list[str]],
+    settings: ReadSettings,
     database_path: Path,
 ) -> dict[str, int]:
-    """年度ごとに、Excel ごとの CSV を SQLite の表「明細」に入れる。年度ごとの行数を返す。
+    """年度ごとに Excel を SQLite の表「明細」に入れる。年度ごとの今ある行数を返す。
 
-    ``years`` は 年度名 → {年度から見た Excel の相対パス: Excel ごとの CSV}。
+    ``years`` は 年度名 → {年度から見た Excel の相対パス: Excel のファイル}。
     """
-    headers = _prepare_headers(years, rename_columns)
+    # 日付が無い Excel があれば、SQLite に触れる前に止まる
+    days_by_year = {year: _group_by_date(year, files) for year, files in years.items()}
     database_path.parent.mkdir(parents=True, exist_ok=True)
     row_counts: dict[str, int] = {}
-    # 1 つのファイルに並行して書くとロックで止まるので、年度は 1 つずつ順に入れる
+    # 付け替えが当たった見出しと、読んだ Excel の数（全体で集める）
+    renamed: set[str] = set()
+    read_count = 0
+    # 1 つのファイルに並行して書くとロックで止まるので、書き込みは 1 つ
     with closing(sqlite3.connect(database_path, isolation_level=None)) as connection:
-        _check_not_old_view(connection, database_path)
-        _check_not_old_record(connection, database_path)
+        _check_not_old_database(connection, database_path)
         _create_record_table(connection)
         _create_detail_table(connection)
-        for year, files in years.items():
-            row_counts[year] = _load_year(connection, year, files, headers)
+        # Excel の読み取りは並行で動かす（SQLite への書き込みはメインの Python だけ）
+        with _ExcelReader(READ_AHEAD_FILES) as reader:
+            for year, days in days_by_year.items():
+                current_rows, year_renamed, year_read = _load_year(
+                    connection, year, days, settings, reader
+                )
+                row_counts[year] = current_rows
+                renamed.update(year_renamed)
+                read_count += year_read
+    _check_renamed(settings, renamed, read_count, sum(len(f) for f in years.values()))
     return row_counts
 
 
-def _check_not_old_view(connection: sqlite3.Connection, database_path: Path) -> None:
-    """前の版で作ったビュー「明細」があれば、黙って壊さずに止まる。"""
+class _ExcelReader:
+    """Excel を並行して読む。結果は予約した順に返す。
+
+    先読みは ``window`` 個まで（読んだ内容をメモリに持ち続けないため）。
+    読む Excel が 1 つも無いときは、子プロセスを起こさない。
+    """
+
+    def __init__(self, window: int) -> None:
+        self._window = window
+        self._executor: ProcessPoolExecutor | None = None
+        self._tasks: list[_ReadTask] = []
+        self._pending: list[Future[_ReadResult]] = []
+
+    def __enter__(self) -> "_ExcelReader":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        if self._executor is not None:
+            self._executor.shutdown()
+            self._executor = None
+
+    def add(self, task: _ReadTask) -> None:
+        """読む Excel を 1 つ予約する。"""
+        self._tasks.append(task)
+        self._fill()
+
+    def take(self, count: int) -> list[_ReadResult]:
+        """予約した Excel の結果を、予約した順に count 件返す。"""
+        results: list[_ReadResult] = []
+        for _ in range(count):
+            future = self._pending.pop(0)
+            results.append(future.result())
+            self._fill()
+        return results
+
+    def _fill(self) -> None:
+        """先読みの枠が空いたら、次の Excel を投入する。"""
+        if not self._tasks:
+            return
+        if self._executor is None:
+            self._executor = ProcessPoolExecutor(max_workers=WORKER_COUNT)
+        while self._tasks and len(self._pending) < self._window:
+            self._pending.append(self._executor.submit(_read_excel, self._tasks.pop(0)))
+
+
+def _load_year(
+    connection: sqlite3.Connection,
+    year: str,
+    days: Mapping[str, Sequence[_ExcelFile]],
+    settings: ReadSettings,
+    reader: _ExcelReader,
+) -> tuple[int, set[str], int]:
+    """1 年度の Excel を入れる。
+
+    戻り値は（今ある行数・付け替えが当たった見出し・読んだ Excel の数）。
+    """
+    fingerprints = _day_fingerprints(days, settings)
+    recorded = _read_records(connection, year)
+    mismatch = _first_mismatch(days, recorded, fingerprints)
+
+    if mismatch is None:
+        # 食い違いが無いので、記録の最後の日より後ろにある新しい日だけ入れる
+        target_days = [date for date in sorted(days) if date not in recorded]
+        redone_days: list[str] = []
+    else:
+        # 食い違いの日より後ろは作り直す（読み方の設定を変えたときなど）
+        target_days = [date for date in sorted(days) if date >= mismatch]
+        redone_days = target_days
+        _reset_from(connection, year, mismatch)
+        logger.info("%s: %s から後ろを作り直します", year, mismatch)
+
+    for date in target_days:
+        for excel in days[date]:
+            reader.add(
+                _ReadTask(
+                    relative_path=excel.relative_path,
+                    path=excel.path,
+                    sheet_name=settings.sheet_name,
+                    header_row=settings.header_row,
+                    last_names=settings.last_names,
+                    rename_columns=settings.rename_columns,
+                )
+            )
+
+    renamed: set[str] = set()
+    read_count = 0
+    for date in target_days:
+        results = reader.take(len(days[date]))
+        _check_read_results(results)
+        for result in results:
+            renamed.update(result.renamed)
+        read_count += len(results)
+        _insert_day(connection, year, date, results, fingerprints[date])
+
+    current_rows = _current_row_count(connection, year)
+    total_rows = _year_row_count(connection, year)
+    if redone_days:
+        logger.info(
+            "%s: 入れた日 %d 日・やり直した日 %d 日（%s から）・今ある行 %d 行・明細の行 %d 行",
+            year,
+            len(target_days),
+            len(redone_days),
+            mismatch,
+            current_rows,
+            total_rows,
+        )
+    else:
+        logger.info(
+            "%s: 入れた日 %d 日・やり直した日 0 日・今ある行 %d 行・明細の行 %d 行",
+            year,
+            len(target_days),
+            current_rows,
+            total_rows,
+        )
+    return current_rows, renamed, read_count
+
+
+def _group_by_date(year: str, files: Mapping[str, Path]) -> dict[str, list[_ExcelFile]]:
+    """Excel を、日付ごとにまとめる。日付が無いファイルがあれば止まる。"""
+    days: dict[str, list[_ExcelFile]] = defaultdict(list)
+    no_date: list[str] = []
+    for relative_path, path in files.items():
+        date = _file_date(path)
+        if not date:
+            no_date.append(relative_path)
+            continue
+        stat = path.stat()
+        days[date].append(
+            _ExcelFile(
+                relative_path=relative_path,
+                path=path,
+                date=date,
+                size=stat.st_size,
+                mtime_ns=stat.st_mtime_ns,
+            )
+        )
+    if no_date:
+        listed = "\n".join(f"  {year}/{name}" for name in sorted(no_date))
+        raise ComkenError(
+            f"ファイル名に日付が無い Excel が {len(no_date)} 件あります。"
+            "日付が無いと「何日の全件か」が分からないため、入れません。\n"
+            f"{listed}\n"
+            "対処: ファイル名に日付を付けてください（例: 売上_20250401.xlsx）。"
+        )
+    for date in days:
+        days[date].sort(key=lambda excel: excel.relative_path)
+    return dict(days)
+
+
+def _day_fingerprints(
+    days: Mapping[str, Sequence[_ExcelFile]], settings: ReadSettings
+) -> dict[str, str]:
+    """日付ごとの指紋を求める（Excel の中身は読まず、ファイルの大きさと更新日時だけを見る）。"""
+    fingerprints: dict[str, str] = {}
+    for date, files in days.items():
+        payload = {
+            "files": [[excel.relative_path, excel.size, excel.mtime_ns] for excel in files],
+            "settings": {
+                "sheet_name": settings.sheet_name,
+                "header_row": settings.header_row,
+                "last_names": list(settings.last_names),
+                "rename_columns": settings.rename_columns,
+            },
+        }
+        text = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        fingerprints[date] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return fingerprints
+
+
+def _first_mismatch(
+    days: Mapping[str, Sequence[_ExcelFile]],
+    recorded: Mapping[str, str],
+    fingerprints: Mapping[str, str],
+) -> str | None:
+    """フォルダの日付の並びと取込記録を比べ、食い違う最初の日を返す。
+
+    食い違い =
+    - 同じ日の Excel が指紋と違う（差し替えられた・読み方の設定を変えた）
+    - 記録に無い日が記録の最後の日より前にある（途中の日を足した）
+    - 記録にある日がフォルダから消えた
+    """
+    last_recorded = max(recorded) if recorded else None
+    for date in sorted(set(days) | set(recorded)):
+        if date in recorded and date in days:
+            if recorded[date] != fingerprints[date]:
+                return date
+        elif date in days:
+            if last_recorded is not None and date < last_recorded:
+                return date
+        else:
+            return date
+    return None
+
+
+def _reset_from(connection: sqlite3.Connection, year: str, date: str) -> None:
+    """date から後ろを作り直すために、明細と取込記録を元に戻す（1 つのトランザクション）。"""
+    connection.execute("BEGIN")
+    try:
+        connection.execute(
+            f"DELETE FROM {_quote(TABLE_NAME)} "
+            f"WHERE {_quote(YEAR_COLUMN)} = ? AND {_quote(FIRST_DAY_COLUMN)} >= ?",
+            (year, date),
+        )
+        connection.execute(
+            f"UPDATE {_quote(TABLE_NAME)} SET {_quote(LAST_DAY_COLUMN)} = '' "
+            f"WHERE {_quote(YEAR_COLUMN)} = ? AND {_quote(LAST_DAY_COLUMN)} >= ?",
+            (year, date),
+        )
+        connection.execute(
+            f"DELETE FROM {_quote(RECORD_TABLE)} "
+            f"WHERE {_quote(YEAR_COLUMN)} = ? AND {_quote(DATE_COLUMN)} >= ?",
+            (year, date),
+        )
+        connection.execute("COMMIT")
+    except BaseException:
+        if connection.in_transaction:
+            connection.execute("ROLLBACK")
+        raise
+
+
+def _insert_day(
+    connection: sqlite3.Connection,
+    year: str,
+    date: str,
+    results: Sequence[_ReadResult],
+    fingerprint: str,
+) -> None:
+    """1 日分の行を、表「明細」に入れる（1 日 1 トランザクション）。
+
+    入れたあとは、その年の今ある行の数が、その日の全行数と同じか確かめる。
+    違えば ROLLBACK して止まる。
+    """
+    current = _current_rows(connection, year)
+    day_rows = _group_rows(results)
+    total = sum(len(rows) for rows in day_rows.values())
+    connection.execute("BEGIN")
+    try:
+        _prepare_columns(connection, year, results)
+        added, closed = _apply_day(connection, year, date, current, day_rows)
+        stored = _current_row_count(connection, year)
+        if stored != total:
+            raise ComkenError(
+                f"{year} の {date} に入れた行数 {stored} が、その日の全行数 {total} と違います。\n"
+                f"「{TABLE_NAME}」の {year} は {date} の前までしか入っていません。\n"
+                "対処: Excel を確かめて、もう一度実行してください。"
+            )
+        _record_day(connection, year, date, fingerprint, total)
+        connection.execute("COMMIT")
+    except BaseException:
+        if connection.in_transaction:
+            connection.execute("ROLLBACK")
+        raise
+    logger.info(
+        "%s %s: 全 %d 行、新しい行 %d、無くなった行 %d",
+        year,
+        date,
+        total,
+        added,
+        closed,
+    )
+
+
+def _group_rows(results: Sequence[_ReadResult]) -> dict[str, list[_DayRow]]:
+    """その日の行を、指紋ごとにまとめる。"""
+    grouped: dict[str, list[_DayRow]] = defaultdict(list)
+    for result in results:
+        for values in result.rows:
+            fingerprint = _row_fingerprint(result.header, values)
+            grouped[fingerprint].append(
+                _DayRow(relative_path=result.relative_path, header=result.header, values=values)
+            )
+    return dict(grouped)
+
+
+def _apply_day(
+    connection: sqlite3.Connection,
+    year: str,
+    date: str,
+    current: Mapping[str, list[int]],
+    day_rows: Mapping[str, list[_DayRow]],
+) -> tuple[int, int]:
+    """指紋ごとに、終了日を付ける行と、新しい行を分ける。
+
+    同じ行が 1 日目に 1 つ・2 日目に 2 つあれば、1 行だけ足す。
+    逆に 1 日目に 2 つ・2 日目に 1 つあれば、1 行だけ終了日を付ける。
+    """
+    # 見出し → 新しく入れる行。同じ見出しの行は 1 つの SQL でまとめて入れる（1 行ずつより速い）
+    new_rows: dict[tuple[str, ...], list[tuple[str, ...]]] = defaultdict(list)
+    # 終了日を付ける行の rowid
+    closed_rowids: list[int] = []
+    # 入れる行の順番が毎回同じになるように、その日の行から順に確かめる
+    # （set で回すと順序が不定になり、行の並びが日によって変わる）
+    for fingerprint in [*day_rows, *(key for key in current if key not in day_rows)]:
+        rowids = current.get(fingerprint, [])
+        rows = day_rows.get(fingerprint, [])
+        if len(rows) > len(rowids):
+            # 足りなかった分だけ、その日を初日として新しい行に入れる
+            for row in rows[len(rowids) :]:
+                new_rows[tuple(row.header)].append(
+                    (year, date, "", row.relative_path, fingerprint, *row.values)
+                )
+        elif len(rows) < len(rowids):
+            # 余った分だけ、その日が無くなったので終了日を付ける
+            closed_rowids.extend(rowids[len(rows) :])
+    for header, values in new_rows.items():
+        connection.executemany(_insert_sql([*FIXED_COLUMNS, *header]), values)
+    connection.executemany(
+        f"UPDATE {_quote(TABLE_NAME)} SET {_quote(LAST_DAY_COLUMN)} = ? WHERE rowid = ?",
+        [(date, rowid) for rowid in closed_rowids],
+    )
+    return sum(len(values) for values in new_rows.values()), len(closed_rowids)
+
+
+def _prepare_columns(
+    connection: sqlite3.Connection, year: str, results: Sequence[_ReadResult]
+) -> None:
+    """その日の Excel の列を、表に足す（上限を超えるなら先に止まる）。"""
+    seen: list[list[str]] = []
+    for result in results:
+        if result.header in seen:
+            continue
+        seen.append(result.header)
+        _check_column_limit(connection, year, [*FIXED_COLUMNS, *result.header])
+        _add_columns(connection, result.header)
+
+
+def _row_fingerprint(header: Sequence[str], values: Sequence[str]) -> str:
+    """1 行の「指紋」を sha1 で求める。
+
+    見出しと値の組で決める。値が空の列は比べない
+    （列が 1 つ増えただけで、行が別物にならないようにするため）。
+    """
+    pairs = [[name, value] for name, value in zip(header, values, strict=True) if value]
+    text = json.dumps(pairs, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()
+
+
+def _check_read_results(results: Sequence[_ReadResult]) -> None:
+    """読めなかった Excel があれば、名前と理由を出して止まる。"""
+    errors = [result for result in results if result.reason]
+    if not errors:
+        return
+    listed = "\n".join(f"  {result.relative_path}: {result.reason}" for result in errors)
+    raise ComkenError(
+        f"読めない Excel が {len(errors)} 件あるため、その日は入れませんでした。\n"
+        f"{listed}\n"
+        "対処: 上の Excel を直して、もう一度実行してください（済んだ日は飛ばします）。"
+    )
+
+
+def _check_renamed(
+    settings: ReadSettings, renamed: set[str], read_count: int, total_count: int
+) -> None:
+    """付け替えの指定が、どの Excel にも当たっていないなら止まる。
+
+    検査は、**プロジェクト全体の Excel を読み終えたとき**だけする。
+    一部の Excel しか読んでいないと、「その見出しの言い方が違う Excel がある」ことを
+    「どの Excel にもない」と誤って判断してしまう
+    （新しい日だけを足したときは、その日の Excel しか読まないため）。
+    読み方の設定を変えたときは指紋が変わるためすべての年度が作り直され、
+    全体を読み終えるので、この検査は設定を変えたときに効く。
+    """
+    if not total_count or read_count != total_count:
+        return
+    missing = [old_name for old_name in settings.rename_columns if old_name not in renamed]
+    if not missing:
+        return
+    listed = "、".join(f"「{old_name}」" for old_name in missing)
+    raise ComkenError(
+        f"RENAME_COLUMNS に書いた見出し{listed}が、どの Excel にもありません。\n"
+        "（読み込んだ Excel の見出しと比べました）\n"
+        "対処: src/constants.py の RENAME_COLUMNS を、Excel の見出しと同じ文字にしてください。"
+    )
+
+
+def _check_not_old_database(connection: sqlite3.Connection, database_path: Path) -> None:
+    """前の版で作った明細.sqlite なら、黙って壊さずに止まる。"""
     row = connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'view' AND name = ?", (TABLE_NAME,)
     ).fetchone()
@@ -89,191 +527,101 @@ def _check_not_old_view(connection: sqlite3.Connection, database_path: Path) -> 
             f"{database_path.name} の「{TABLE_NAME}」がビューとして残っています。\n"
             "対処: 前の版で作った output/明細.sqlite を消してから、もう一度実行してください。"
         )
-
-
-def _check_not_old_record(connection: sqlite3.Connection, database_path: Path) -> None:
-    """前の版で作った取込記録（年度ごとの記録）なら、黙って壊さずに止まる。"""
-    columns = _record_columns(connection)
-    if columns and EXCEL_COLUMN not in columns:
+    record_columns = _record_columns(connection)
+    if record_columns and DATE_COLUMN not in record_columns:
         raise ComkenError(
             f"{database_path.name} の「{RECORD_TABLE}」が前の版の形です"
-            f"（{EXCEL_COLUMN} の列がありません）。\n"
+            f"（{DATE_COLUMN} の列がありません）。\n"
+            "対処: 前の版で作った output/明細.sqlite を消してから、もう一度実行してください。"
+        )
+    detail_columns = _detail_columns(connection)
+    if detail_columns and FIRST_DAY_COLUMN not in detail_columns:
+        raise ComkenError(
+            f"{database_path.name} の「{TABLE_NAME}」が前の版の形です"
+            f"（{FIRST_DAY_COLUMN} の列がありません）。\n"
             "対処: 前の版で作った output/明細.sqlite を消してから、もう一度実行してください。"
         )
 
 
 def _create_detail_table(connection: sqlite3.Connection) -> None:
-    """明細の表と、年度と Excel を見るための索引を用意する。"""
+    """明細の表と、索引を用意する。"""
     connection.execute(_create_table_sql(TABLE_NAME, FIXED_COLUMNS))
-    # Excel 1 ファイル分の行を探したり消したりするときに全行を読まずに済むように索引を張る
+    # その年の今ある行を探すときの索引
     connection.execute(
         f"CREATE INDEX IF NOT EXISTS {_quote(INDEX_NAME)} "
-        f"ON {_quote(TABLE_NAME)}({_quote(YEAR_COLUMN)}, {_quote(EXCEL_COLUMN)})"
+        f"ON {_quote(TABLE_NAME)}"
+        f"({_quote(YEAR_COLUMN)}, {_quote(LAST_DAY_COLUMN)}, {_quote(ROW_FINGERPRINT_COLUMN)})"
+    )
+    # 作り直しするとき、対象日から後ろの行を探すときの索引
+    connection.execute(
+        f"CREATE INDEX IF NOT EXISTS {_quote(FIRST_DAY_INDEX_NAME)} "
+        f"ON {_quote(TABLE_NAME)}({_quote(FIRST_DAY_COLUMN)})"
     )
 
 
 def _create_record_table(connection: sqlite3.Connection) -> None:
-    """Excel ごとの指紋をしまう表を用意する。"""
+    """日ごとの指紋をしまう表を用意する。"""
     connection.execute(
         f"CREATE TABLE IF NOT EXISTS {_quote(RECORD_TABLE)} ("
-        f"{_quote(YEAR_COLUMN)} TEXT, {_quote(EXCEL_COLUMN)} TEXT, "
+        f"{_quote(YEAR_COLUMN)} TEXT, {_quote(DATE_COLUMN)} TEXT, "
         f"{_quote(FINGERPRINT_COLUMN)} TEXT, {_quote(ROW_COUNT_COLUMN)} INTEGER, "
-        f"PRIMARY KEY ({_quote(YEAR_COLUMN)}, {_quote(EXCEL_COLUMN)}))"
+        f"PRIMARY KEY ({_quote(YEAR_COLUMN)}, {_quote(DATE_COLUMN)}))"
     )
 
 
-def _prepare_headers(
-    years: Mapping[str, Mapping[str, Path]], rename_columns: Mapping[str, str | list[str]]
-) -> dict[Path, list[str]]:
-    """全部の CSV の見出しを読み、付け替え・番号付け・検査まで終える。"""
-    csv_paths = [path for files in years.values() for path in files.values()]
-    old_headers = {path: read_header(path) for path in csv_paths}
-    _report_last_columns(old_headers)
-    # 付け替えた後の名前を、次の行の付け替えで探さないよう、元の見出しとは別に持つ
-    headers = {path: list(names) for path, names in old_headers.items()}
-    for old_name, new_names in rename_columns.items():
-        # 1 つだけのときも、1 個の並びとして同じように扱う
-        new_names = [new_names] if isinstance(new_names, str) else new_names
-        _rename(headers, old_headers, old_name, new_names)
-    headers = {path: _number_same_names(names) for path, names in headers.items()}
-    _check_blank_names(headers)
-    _check_fixed_columns(headers)
-    _warn_no_date(csv_paths)
-    return headers
+def _read_records(connection: sqlite3.Connection, year: str) -> dict[str, str]:
+    """取込記録から、その年度の日付ごとの指紋を読む。"""
+    rows = connection.execute(
+        f"SELECT {_quote(DATE_COLUMN)}, {_quote(FINGERPRINT_COLUMN)} "
+        f"FROM {_quote(RECORD_TABLE)} WHERE {_quote(YEAR_COLUMN)} = ?",
+        (year,),
+    ).fetchall()
+    return {row[0]: row[1] for row in rows}
 
 
-def _load_year(
+def _record_day(
     connection: sqlite3.Connection,
     year: str,
-    files: Mapping[str, Path],
-    headers: Mapping[Path, list[str]],
-) -> int:
-    """1 年度の行を表「明細」に入れる。1 ファイルずつ直して、合計行数を返す。"""
-    # 年度の中で順番を固定する（列の並びと行の並びが毎回同じになるように）
-    ordered = [(relative_path, files[relative_path]) for relative_path in sorted(files)]
-    _warn_partial_columns({path: headers[path] for _, path in ordered})
-    records = _read_records(connection, year)
-    added = 0
-    reloaded = 0
-    deleted = 0
-    unchanged = 0
-
-    # フォルダから消えた Excel は、明細からも記録からも消す
-    for relative_path in sorted(records):
-        if relative_path in files:
-            continue
-        _delete_file(connection, year, relative_path)
-        deleted += 1
-        logger.info("%s の %s はフォルダに無いので明細から消しました", year, relative_path)
-
-    for relative_path, csv_path in ordered:
-        names = headers[csv_path]
-        fingerprint = _fingerprint(csv_path, names)
-        record = records.get(relative_path)
-        if record is not None and _is_unchanged(
-            connection, year, relative_path, record, fingerprint
-        ):
-            unchanged += 1
-            continue
-        _check_column_limit(connection, year, [*FIXED_COLUMNS, *names])
-        row_count = _load_file(connection, year, relative_path, csv_path, names, fingerprint)
-        if record is None:
-            added += 1
-            logger.info("%s の %s を入れました: %d 行", year, relative_path, row_count)
-        else:
-            reloaded += 1
-            logger.info("%s の %s を入れ直しました: %d 行", year, relative_path, row_count)
-
-    total = _year_row_count(connection, year)
-    logger.info(
-        "%s: 追加 %d 件・入れ直し %d 件・削除 %d 件・変わらず %d 件、明細は合計 %d 行",
-        year,
-        added,
-        reloaded,
-        deleted,
-        unchanged,
-        total,
+    date: str,
+    fingerprint: str,
+    row_count: int,
+) -> None:
+    """入れた 1 日を記録する（次に作り直さないため）。"""
+    connection.execute(
+        f"INSERT OR REPLACE INTO {_quote(RECORD_TABLE)} "
+        f"({_quote(YEAR_COLUMN)}, {_quote(DATE_COLUMN)}, "
+        f"{_quote(FINGERPRINT_COLUMN)}, {_quote(ROW_COUNT_COLUMN)}) VALUES (?, ?, ?, ?)",
+        (year, date, fingerprint, row_count),
     )
-    return total
 
 
-def _is_unchanged(
-    connection: sqlite3.Connection,
-    year: str,
-    relative_path: str,
-    record: _FileRecord,
-    fingerprint: str,
-) -> bool:
-    """指紋が同じで、明細にも入れたとおりの行があれば、入れ直さなくてよい。"""
-    if record.fingerprint != fingerprint:
-        return False
-    return _file_row_count(connection, year, relative_path) == record.row_count
+def _current_rows(connection: sqlite3.Connection, year: str) -> dict[str, list[int]]:
+    """その年の今ある行（終了日が空）を、指紋ごとに rowid のリストでまとめる。"""
+    rows = connection.execute(
+        f"SELECT rowid, {_quote(ROW_FINGERPRINT_COLUMN)} FROM {_quote(TABLE_NAME)} "
+        f"WHERE {_quote(YEAR_COLUMN)} = ? AND {_quote(LAST_DAY_COLUMN)} = '' ORDER BY rowid",
+        (year,),
+    ).fetchall()
+    grouped: dict[str, list[int]] = defaultdict(list)
+    for rowid, fingerprint in rows:
+        grouped[fingerprint].append(rowid)
+    return dict(grouped)
 
 
-def _delete_file(connection: sqlite3.Connection, year: str, relative_path: str) -> None:
-    """フォルダから消えた Excel の行と記録を消す。"""
-    connection.execute("BEGIN")
-    try:
-        connection.execute(
-            f"DELETE FROM {_quote(TABLE_NAME)} "
-            f"WHERE {_quote(YEAR_COLUMN)} = ? AND {_quote(EXCEL_COLUMN)} = ?",
-            (year, relative_path),
-        )
-        connection.execute(
-            f"DELETE FROM {_quote(RECORD_TABLE)} "
-            f"WHERE {_quote(YEAR_COLUMN)} = ? AND {_quote(EXCEL_COLUMN)} = ?",
-            (year, relative_path),
-        )
-        connection.execute("COMMIT")
-    except BaseException:
-        if connection.in_transaction:
-            connection.execute("ROLLBACK")
-        raise
+def _current_row_count(connection: sqlite3.Connection, year: str) -> int:
+    """表「明細」にある、その年の今ある行数。"""
+    return connection.execute(
+        f"SELECT COUNT(*) FROM {_quote(TABLE_NAME)} "
+        f"WHERE {_quote(YEAR_COLUMN)} = ? AND {_quote(LAST_DAY_COLUMN)} = ''",
+        (year,),
+    ).fetchone()[0]
 
 
-def _load_file(
-    connection: sqlite3.Connection,
-    year: str,
-    relative_path: str,
-    csv_path: Path,
-    names: Sequence[str],
-    fingerprint: str,
-) -> int:
-    """Excel 1 ファイルの行を表「明細」に入れ直す。入れた行数を返す。
-
-    1 ファイル 1 トランザクション。途中で止まったときは、そのファイルは前の中身のまま残る
-    （記録も前のままなので、直して動かし直せば、そのファイルから入れ直される）。
-    """
-    columns = [*FIXED_COLUMNS, *names]
-    connection.execute("BEGIN")
-    try:
-        # 前に入っていたこのファイルの行を消す
-        connection.execute(
-            f"DELETE FROM {_quote(TABLE_NAME)} "
-            f"WHERE {_quote(YEAR_COLUMN)} = ? AND {_quote(EXCEL_COLUMN)} = ?",
-            (year, relative_path),
-        )
-        # 今回から出た列は表の右に足す
-        _add_columns(connection, names)
-        read_count = _insert_rows(
-            connection,
-            _insert_sql(columns),
-            _iter_file_rows(year, relative_path, csv_path, names),
-        )
-        stored = _file_row_count(connection, year, relative_path)
-        if stored != read_count:
-            raise ComkenError(
-                f"{relative_path} に入れた行数 {stored} が、CSV の行数 {read_count} と違います。\n"
-                f"「{TABLE_NAME}」の {year} の {relative_path} は前のままです。\n"
-                "対処: Excel を確かめて、もう一度実行してください。"
-            )
-        _record_load(connection, year, relative_path, fingerprint, read_count)
-        connection.execute("COMMIT")
-    except BaseException:
-        if connection.in_transaction:
-            connection.execute("ROLLBACK")
-        raise
-    return read_count
+def _year_row_count(connection: sqlite3.Connection, year: str) -> int:
+    """表「明細」にある、その年度の行数。"""
+    return connection.execute(
+        f"SELECT COUNT(*) FROM {_quote(TABLE_NAME)} WHERE {_quote(YEAR_COLUMN)} = ?", (year,)
+    ).fetchone()[0]
 
 
 def _check_column_limit(connection: sqlite3.Connection, year: str, columns: Sequence[str]) -> None:
@@ -289,7 +637,7 @@ def _check_column_limit(connection: sqlite3.Connection, year: str, columns: Sequ
 
 def _merged_columns(connection: sqlite3.Connection, columns: Sequence[str]) -> list[str]:
     """表の今の列と今回の列を合わせたもの（表の今の列が先）。"""
-    merged = _table_columns(connection)
+    merged = _detail_columns(connection)
     for name in columns:
         if name not in merged:
             merged.append(name)
@@ -299,10 +647,9 @@ def _merged_columns(connection: sqlite3.Connection, columns: Sequence[str]) -> l
 def _add_columns(connection: sqlite3.Connection, columns: Sequence[str]) -> None:
     """表に無い列を、右に足す。
 
-    入れる前に足しておくと、前の年度の行はその列が空文字のまま残る
-    （今まで、年度ごとに表を分けていたときと同じ結果）。
+    入れる前に足しておくと、前の年度の行はその列が空文字のまま残る。
     """
-    existing = _table_columns(connection)
+    existing = _detail_columns(connection)
     for name in columns:
         if name in existing:
             continue
@@ -312,104 +659,8 @@ def _add_columns(connection: sqlite3.Connection, columns: Sequence[str]) -> None
         existing.append(name)
 
 
-def _insert_rows(
-    connection: sqlite3.Connection, insert_sql: str, rows: Iterator[tuple[str, ...]]
-) -> int:
-    """行を 1 万行ずつ入れる。CSV から読んだ行数を返す。"""
-    count = 0
-    batch: list[tuple[str, ...]] = []
-    for row in rows:
-        batch.append(row)
-        count += 1
-        if len(batch) >= INSERT_BATCH_SIZE:
-            connection.executemany(insert_sql, batch)
-            batch = []
-    if batch:
-        connection.executemany(insert_sql, batch)
-    return count
-
-
-def _iter_file_rows(
-    year: str, relative_path: str, csv_path: Path, names: Sequence[str]
-) -> Iterator[tuple[str, ...]]:
-    """表に入れる行を CSV から読み出す。先頭に 3 列（年度・ファイルの日付・元のExcel）を足す。"""
-    file_date = _file_date(csv_path)
-    for row in _iter_rows(csv_path, list(names), list(names)):
-        yield (year, file_date, relative_path, *row)
-
-
-def _iter_rows(path: Path, names: list[str], columns: list[str]) -> Iterator[list[str]]:
-    # 列の並びや数が違う Excel もあるので、見出しの名前で合わせる
-    order = [names.index(column) if column in names else None for column in columns]
-    with path.open(encoding=CSV_ENCODING, newline="") as file:
-        reader = csv.reader(file)
-        next(reader)
-        for row in reader:
-            kept = ["" if index is None else row[index] for index in order]
-            yield kept
-
-
-def _fingerprint(csv_path: Path, names: Sequence[str]) -> str:
-    """Excel 1 ファイルの「指紋」を sha256 で求める。
-
-    CSV の（大きさ・更新日時）と、付け替え・番号付けの後のこのファイルの見出しを
-    JSON にして sha256 する。ほかのファイルの列が増えても、このファイルの行は変わらないので
-    入れ直さない。RENAME_COLUMNS を直してこのファイルの見出しが変われば入れ直す。
-    """
-    stat = csv_path.stat()
-    payload = {
-        "size": stat.st_size,
-        "mtime_ns": stat.st_mtime_ns,
-        "header": list(names),
-    }
-    text = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def _read_records(connection: sqlite3.Connection, year: str) -> dict[str, _FileRecord]:
-    """取込記録から、その年度にある Excel ごとの記録を読む。"""
-    rows = connection.execute(
-        f"SELECT {_quote(EXCEL_COLUMN)}, {_quote(FINGERPRINT_COLUMN)}, {_quote(ROW_COUNT_COLUMN)} "
-        f"FROM {_quote(RECORD_TABLE)} WHERE {_quote(YEAR_COLUMN)} = ?",
-        (year,),
-    ).fetchall()
-    return {row[0]: _FileRecord(fingerprint=row[1], row_count=row[2]) for row in rows}
-
-
-def _record_load(
-    connection: sqlite3.Connection,
-    year: str,
-    relative_path: str,
-    fingerprint: str,
-    row_count: int,
-) -> None:
-    """入れた Excel 1 ファイルを記録する（次に入れ直さないため）。"""
-    connection.execute(
-        f"INSERT OR REPLACE INTO {_quote(RECORD_TABLE)} "
-        f"({_quote(YEAR_COLUMN)}, {_quote(EXCEL_COLUMN)}, "
-        f"{_quote(FINGERPRINT_COLUMN)}, {_quote(ROW_COUNT_COLUMN)}) VALUES (?, ?, ?, ?)",
-        (year, relative_path, fingerprint, row_count),
-    )
-
-
-def _year_row_count(connection: sqlite3.Connection, year: str) -> int:
-    """表「明細」にある、その年度の行数。"""
-    return connection.execute(
-        f"SELECT COUNT(*) FROM {_quote(TABLE_NAME)} WHERE {_quote(YEAR_COLUMN)} = ?", (year,)
-    ).fetchone()[0]
-
-
-def _file_row_count(connection: sqlite3.Connection, year: str, relative_path: str) -> int:
-    """表「明細」にある、その年度・その Excel の行数。"""
-    return connection.execute(
-        f"SELECT COUNT(*) FROM {_quote(TABLE_NAME)} "
-        f"WHERE {_quote(YEAR_COLUMN)} = ? AND {_quote(EXCEL_COLUMN)} = ?",
-        (year, relative_path),
-    ).fetchone()[0]
-
-
-def _table_columns(connection: sqlite3.Connection) -> list[str]:
-    """表の今の列の名前を、並び順で返す。"""
+def _detail_columns(connection: sqlite3.Connection) -> list[str]:
+    """明細の表の列の名前を、並び順で返す（表が無ければ空）。"""
     return [row[1] for row in connection.execute(f"PRAGMA table_info({_quote(TABLE_NAME)})")]
 
 
@@ -443,129 +694,24 @@ def _quote(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
-def _file_date(csv_path: Path) -> str:
+def _file_date(path: Path) -> str:
     """Excel のファイル名の日付を YYYY-MM-DD で返す。日付が無ければ空文字。"""
-    date = date_in_name(csv_path.name)
+    date = date_in_name(path.name)
     if date is None:
         return ""
     return date.strftime(DATE_FORMAT)
 
 
-def _warn_no_date(csv_paths: Sequence[Path]) -> None:
-    """ファイル名に日付が無い Excel を知らせる。"""
-    names = [path.stem for path in csv_paths if not _file_date(path)]
-    if names:
-        logger.warning(
-            "ファイル名に日付が無い Excel が %d 件あり、ファイルの日付を空にしました: %s",
-            len(names),
-            names,
-        )
-
-
-def _report_last_columns(headers: dict[Path, list[str]]) -> None:
-    """どの列まで読んだかをログに出す。"""
-    # 最後の列の記号 → そこまで読んだ Excel の名前
-    excel_names: dict[str, list[str]] = {}
-    for path, names in headers.items():
-        excel_names.setdefault(get_column_letter(len(names)), []).append(path.stem)
-    for letter, names in excel_names.items():
-        logger.info("%s 列まで読んだ Excel: %d 件（%s など）", letter, len(names), names[0])
-
-
-def _rename(
-    headers: dict[Path, list[str]],
-    old_headers: dict[Path, list[str]],
-    old_name: str,
-    new_names: list[str],
-) -> None:
-    """元の見出しが ``old_name`` の列を、左から順に ``new_names`` の名前にする。"""
-    # 見出しの数が合わなかった Excel の名前と、その数
-    mismatched: list[str] = []
-    renamed_count = 0
-    for path, names in old_headers.items():
-        positions = [
-            index
-            for index, name in enumerate(names)
-            if normalize_name(name) == normalize_name(old_name)
-        ]
-        if len(positions) == len(new_names):
-            for index, new_name in zip(positions, new_names, strict=True):
-                headers[path][index] = new_name
-            renamed_count += 1
-        elif positions:
-            mismatched.append(f"{path.stem}（{len(positions)} 個）")
-    if not renamed_count and not mismatched:
-        raise ComkenError(
-            f"RENAME_COLUMNS に書いた見出し「{old_name}」が、どの Excel にもありません。\n"
-            "対処: src/constants.py の RENAME_COLUMNS を、Excel の見出しと同じ文字にしてください。"
-        )
-    logger.info("見出し「%s」を %s に変えた Excel: %d 件", old_name, new_names, renamed_count)
-    if mismatched:
-        # 1 個しか無いときに左から当てはめると、日付の列に「判定」と付けてしまうことがある
-        logger.warning(
-            "見出し「%s」が %d 個ではない Excel が %d 件あり、付け替えませんでした: %s",
-            old_name,
-            len(new_names),
-            len(mismatched),
-            "、".join(mismatched),
-        )
-
-
-def _number_same_names(old_names: list[str]) -> list[str]:
-    """同じ見出しを、左から「金額」「金額_2」「金額_3」にする。"""
-    names: list[str] = []
-    for old_name in old_names:
-        name, count = old_name, 1
-        while name and name in names:
-            count += 1
-            name = f"{old_name}_{count}"
-        names.append(name)
-    return names
-
-
-def _check_blank_names(headers: Mapping[Path, list[str]]) -> None:
-    # 見出しの無い列は、列名にならない
-    errors = []
-    for path, names in headers.items():
-        blanks = [get_column_letter(number) for number, name in enumerate(names, 1) if not name]
-        if blanks:
-            errors.append(f"{path.stem}: {', '.join(blanks)} 列")
-    if errors:
-        raise ComkenError(
-            "見出しが空の列があります。\n"
-            + "\n".join(errors)
-            + '\n対処: src/constants.py の RENAME_COLUMNS に、\'"": "付けたい名前"\' のように'
-            "書いて名前を付けてください。"
-        )
-
-
-def _check_fixed_columns(headers: Mapping[Path, list[str]]) -> None:
-    """先頭に足す列と同じ見出しがあると、表の列が重複してしまう。"""
-    for path, names in headers.items():
-        found = [name for name in FIXED_COLUMNS if name in names]
-        if found:
-            raise ComkenError(
-                f"{path.stem} の見出しに {found} があります。\n"
-                "対処: src/constants.py の RENAME_COLUMNS で、名前を変えてください。"
-            )
-
-
-def _warn_partial_columns(headers: Mapping[Path, list[str]]) -> None:
-    """一部の Excel にしか無い列を知らせる（その列が無い Excel の行は空欄になる）。"""
-    # 見出し → その見出しがある Excel の名前
-    excel_names: dict[str, list[str]] = {}
-    for path, names in headers.items():
-        for column in names:
-            excel_names.setdefault(column, []).append(path.stem)
-    # 見出しの名前が変わると 2 つの列に分かれるので、一部の Excel にしか無い列を知らせる
-    for column, names in excel_names.items():
-        if len(names) < len(headers):
-            logger.warning(
-                "列「%s」があるのは %d 件中 %d 件の Excel だけです（%s から %s まで）。"
-                "無い Excel の行は空欄にしました",
-                column,
-                len(headers),
-                len(names),
-                names[0],
-                names[-1],
-            )
+def _read_excel(task: _ReadTask) -> _ReadResult:
+    """Excel 1 個を読む。読めなかったときは理由を持って返す（後でまとめて出すため）。"""
+    try:
+        header, rows = read_table(task.path, task.sheet_name, task.header_row, task.last_names)
+        names, renamed = prepare_header(header, task.rename_columns, task.relative_path)
+    except (ComkenError, OSError) as error:
+        return _ReadResult(relative_path=task.relative_path, reason=str(error))
+    return _ReadResult(
+        relative_path=task.relative_path,
+        header=names,
+        rows=rows,
+        renamed=renamed,
+    )

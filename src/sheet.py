@@ -3,6 +3,8 @@
 openpyxl の普通の読み方は、値と数式で同じシートを 2 回読み、1 セルごとに辞書を作る。
 ここでは 1 回だけ読み、ほとんどを占める文字と数値はその場で取り出す（読む時間は 3 分の 1 ほど）。
 残りの日付・真偽値・エラー値などは openpyxl の読み取りをそのまま使うので、値は変わらない。
+
+``read_table()`` は、読んだ Excel を見出しと行の並び（値は全部文字）で返す。
 """
 
 import unicodedata
@@ -66,6 +68,35 @@ def read_sheet(
         rows = [row for row in computed_rows if _has_value(row)]
         column_count = _count_columns(rows[0] if rows else (), last_names)
         return [list(row[:column_count]) for row in rows if _has_value(row[:column_count])]
+
+
+def read_table(
+    path: Path, sheet_name: str, header_row: int, last_names: Sequence[str]
+) -> tuple[list[str], list[list[str]]]:
+    """Excel の 1 シートを、見出しと行の並びで返す。値は全部文字。
+
+    見出しのセル内改行は除き、最後の列の見出しは ``last_names[0]`` にそろえる。
+    どの行も同じ列数になるよう、一番長い行に合わせて空欄を足す。
+    """
+    rows = read_sheet(path, sheet_name, header_row, last_names)
+    if not rows:
+        raise ComkenError(f"シート「{sheet_name}」の {header_row} 行目より下が空です。")
+    # 見出しのセル内改行は、Access の列名に使えない
+    header = ["" if name is None else "".join(str(name).splitlines()) for name in rows[0]]
+    # 最後の列は Excel によって言い方が違うことがあるので、1 つ目の名前にそろえる
+    header[-1] = last_names[0]
+    # どの行も同じ列数になるよう、一番長い行に合わせて空欄を足す
+    width = max(map(len, rows))
+    header = [*header, *[""] * (width - len(header))]
+    values = [[_to_text(value) for value in row] for row in rows[1:]]
+    return header, [[*row, *[""] * (width - len(row))] for row in values]
+
+
+def _to_text(value: object) -> str:
+    """Excel の値を文字にする（表に入れるときと同じ形）。"""
+    if value is None:
+        return ""
+    return str(value)
 
 
 def _count_columns(header: Sequence[object], last_names: Sequence[str]) -> int:

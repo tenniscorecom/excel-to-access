@@ -117,6 +117,37 @@ class TestReadSheet:
             sheet.read_sheet(path, "無い", 1, ["番号"])
 
 
+class TestReadTable:
+    """見出しと行の並び（値は全部文字）で返す形を確かめる。"""
+
+    def test_returns_header_and_rows_as_text(self, tmp_path):
+        """見出しの改行を落とし、最後の列の見出しをそろえ、値を文字にする。"""
+        path = tmp_path / "a.xlsx"
+        workbook = Workbook()
+        worksheet = workbook.worksheets[0]
+        worksheet.title = "明細"
+        worksheet.append(["番号", "金額\n（税込） "])
+        worksheet.append(["001", 100])
+        worksheet.append([None, "1,500"])
+        workbook.save(path)
+
+        header, rows = sheet.read_table(path, "明細", 1, ["金額", "金額（税込）"])
+
+        # 最後の列の見出しは、1 つ目の名前にそろえる
+        assert header == ["番号", "金額"]
+        assert rows == [["001", "100"], ["", "1,500"]]
+
+    def test_stops_when_sheet_is_empty(self, tmp_path):
+        """シートが空なら、止まる。"""
+        path = tmp_path / "a.xlsx"
+        workbook = Workbook()
+        workbook.worksheets[0].title = "明細"
+        workbook.save(path)
+
+        with pytest.raises(ComkenError, match="空です"):
+            sheet.read_table(path, "明細", 1, ["金額"])
+
+
 class _FakeExcel:
     """計算し終えた値を返す Excel。"""
 
