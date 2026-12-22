@@ -46,6 +46,7 @@ Python から直接なら `python main.py load` / `python main.py report` です
 
 | ファイル | 中身 |
 |---|---|
+| `launch.bat` | 起動の本体。各 bat はこれを呼ぶ。引数で工程を選べる（load / report） |
 | **`config.ini`** | **直すところ。入力・SQLite・集計の SQL と Excel の場所、読むシート・見出しの行・最後の列、対象日** |
 | `src/run.py` | 2 つの工程（SQLite に入れる・集計する）。先頭に見出しの付け替え（`RENAME_COLUMNS`） |
 | `src/sheet.py` | Excel の 1 シートを速く読む |
@@ -62,4 +63,4 @@ python -m ruff check .
 python -m pytest tests
 ```
 
-`PYTHONPATH` に comken の場所が要ります。comken を移したら `launch.bat`（各 bat が呼ぶ起動の本体）と `.vscode/settings.json` の 2 つを直します。
+`PYTHONPATH` に comken の場所が要ります。comken を移したら PC の環境変数 `PYTHONPATH` と `.vscode/settings.json` の 2 つを直します。

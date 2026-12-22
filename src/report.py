@@ -29,8 +29,9 @@ logger = logging.getLogger(__name__)
 EXCEL_MAX_ROWS = 1_048_576
 # 一時表「対象日の明細」の名前
 TARGET_TABLE = "対象日の明細"
-# tables/ の .sql が作る表の名前として使えない接頭辞
-# tables/ の表に付けられない名前（本物の表とぶつかる）。sqlite_ で始まる名前は SQLite が使う
+# tables/ の .sql が作る表の名前として使えないのは、
+# 「明細」・「取込記録」・「対象日の明細」と同じ名前と、sqlite_ で始まる名前だけ
+# （sqlite_ で始まる名前は SQLite が内部用。明細_判定 のように違う名前なら使える）
 FORBIDDEN_TABLE_NAMES = ("明細", "取込記録", TARGET_TABLE)
 # 対象日の書き方（YYYY-MM-DD）
 DATE_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2}")

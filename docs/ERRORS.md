@@ -27,16 +27,20 @@
 | 読めない Excel が … 件あるため | シートが無い、壊れている、開かれている | 画面に出た Excel を直して、もう一度動かす（済んだ日は飛ばす） |
 | Excel がありません: … | `INPUT_FOLDER` の場所が違う・中に .xlsx / .xlsm が無い | `config.ini` の `INPUT_FOLDER` を、年度の Excel が入ったフォルダにする |
 | シート「…」がありません。あるシート: … | その Excel のシート名が `SHEET_NAME` と違う | メッセージの「あるシート」を見て、`config.ini` の `[EXCEL]` の `SHEET_NAME` か Excel のシート名を直す |
+| シート「…」の … 行目より下が空です | その Excel には、指定した見出し行より下にデータが無い | Excel を開いて見出しの行を確かめ、`config.ini` の `[EXCEL]` の `HEADER_ROW` を直す（見出し行が合っていれば、その Excel の中身は空） |
 | 集計の SQL が動きませんでした: … | `queries/` の `.sql` の書き方が間違っている | メッセージに出た sqlite3 の文言を見て SQL を直す |
+| 集計の SQL が結果を返しませんでした: … | `queries/` の `.sql` が、結果を返さない文（`CREATE`・`UPDATE` など）になっている | `queries/` の `.sql` は `SELECT` の文にする（表を作る SQL は `tables/` に置く） |
 | tables/ の SQL が動きませんでした: … | `tables/` の `.sql` の書き方が間違っている | メッセージに出た sqlite3 の文言を見て SQL を直す |
 | 集計を書き込めませんでした: … | `集計.xlsx` を Excel で開いている | `集計.xlsx` を閉じて、もう一度実行する |
+| 集計の結果が、見出しを含めて 1 シートの上限 … 行を超えました: … | 1 シートの行数が Excel の上限（1,048,576 行）を超えている | 集計の粒度を粗くする（`GROUP BY` を足すなど） |
+| シート名に使えない文字があります: … | `.sql` のファイル名が Excel のシート名に使えない文字を含む | `.sql` のファイル名を、Excel のシート名に使える文字に直す |
 | … に入れた行数 … が、その日の全行数 … と違います | SQLite に入れられた行が足りない | 結果は使わない。Excel を確かめてから、もう一度実行する |
 | 最後の列の見出し … がありません | その Excel だけ見出しの言い方が違うか、見出しの行が違う | Excel を開いて見出しを確かめ、`config.ini` の `[EXCEL]` の `LAST_COLUMN_NAMES` に書き足す |
 | 見出しが空の列があります | 最後の列までの間に、見出しの無い列がある | `RENAME_COLUMNS` に `"": "付けたい名前"` のように書く |
 | の見出しに … があります | Excel の見出しが `年度`・`初日`・`終了日`・`初出のExcel`・`行の指紋` のどれかと同じ | `RENAME_COLUMNS` で別の名前に変える（表が使う名前なので、そのままでは表を作れない） |
 | RENAME_COLUMNS に書いた見出し … が、どの Excel にもありません | 左側の「今の見出し」が Excel と違う | Excel を開いて見出しを確かめ、`src/run.py` の `RENAME_COLUMNS` を直す |
 | 対象日の書き方が違います: … | `config.ini` の `TARGET_DATES` が `YYYY-MM-DD` でない | `config.ini` の `[REPORT]` の `TARGET_DATES` を `2026-11-15` のような形にする |
-| tables/ の表の名前「…」は使えません | 本物の表（`明細`・`取込記録`・`対象日の明細`）と名前がぶつかる | `tables/` のファイル名を、`明細` などで始まらない名前に直す |
+| tables/ の表の名前「…」は使えません | 本物の表（`明細`・`取込記録`・`対象日の明細`）と名前がぶつかる | `tables/` のファイル名を、`明細` と同じ名前にしない（`明細_判定` のように別の名前にする。`sqlite_` で始まる名前も使わない） |
 | config.ini に [REPORT] の節がありません | `config.ini` に `[REPORT]` が無い | メッセージのとおり `[REPORT]` と `TARGET_DATES` を書き足す |
 | config.ini に [REPORT] の TARGET_DATES がありません | `config.ini` の `[REPORT]` に `TARGET_DATES` の行が無い | メッセージのとおり `TARGET_DATES` の行を書き足す |
 | 明細が 1 日も入っていません | SQLite の中身が空 | 先に `python main.py load` を動かす |
