@@ -21,6 +21,8 @@ from comken.exceptions import ComkenError
 from openpyxl import Workbook
 from openpyxl.worksheet._write_only import WriteOnlyWorksheet
 
+from src.load import check_not_old_database
+
 logger = logging.getLogger(__name__)
 
 # Excel の 1 シートに置ける行数（1 行目は列名）
@@ -60,6 +62,7 @@ def write_reports(
     workbook = Workbook(write_only=True)
     try:
         with closing(sqlite3.connect(database_path)) as connection:
+            check_not_old_database(connection, database_path)
             targets = _resolve_targets(connection, target_dates)
             table_paths = _table_sql_paths(table_query_folder)
             _write_sheets(workbook, connection, sql_paths, table_paths, targets)
@@ -123,7 +126,8 @@ def _parse_target_dates(target_dates: str | list[str]) -> list[str]:
                 "（例: TARGET_DATES = [2026-11-15, 2025-11-15]）。"
             )
         dates.append(text)
-    return dates
+    # 同じ日を 2 回書いても、2 回分は出さない
+    return list(dict.fromkeys(dates))
 
 
 def _is_target_date(text: str) -> bool:
@@ -223,11 +227,16 @@ def _write_sheets(
 
 
 def _uses_target_date(sql: str, table_names: Sequence[str]) -> bool:
-    """SQL が対象日ごとの表を使うかどうか。"""
-    if TARGET_TABLE in sql:
-        return True
-    lowered = sql.lower()
-    return any(name.lower() in lowered for name in table_names)
+    """SQL が対象日ごとの表を使うかどうか。
+
+    コメントと '…' の文字は見ない。表の名前は、前後が名前の続き（文字・数字・_）でないときだけ
+    当てる（「判定」の表があっても、列の「判定結果」では当てない）。
+    """
+    code = re.sub(r"--[^\n]*|/\*.*?\*/|'(?:[^']|'')*'", " ", sql, flags=re.DOTALL).lower()
+    return any(
+        re.search(rf"(?<!\w){re.escape(name.lower())}(?!\w)", code)
+        for name in (TARGET_TABLE, *table_names)
+    )
 
 
 def _append_target_sheet(
@@ -300,7 +309,7 @@ def _check_row_limit(name: str, row_counts: dict[str, int]) -> None:
     """1 シートに入る行数を越えたら止まる。"""
     if row_counts.get(name, 0) + 1 > EXCEL_MAX_ROWS:
         raise ComkenError(
-            f"集計の結果が {EXCEL_MAX_ROWS} 行を超えました: {name}\n"
+            f"集計の結果が、見出しを含めて 1 シートの上限 {EXCEL_MAX_ROWS} 行を超えました: {name}\n"
             "対処: 集計の粒度を粗くしてください（GROUP BY を足すなど）。"
         )
 

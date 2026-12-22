@@ -147,7 +147,7 @@ class TestTargetDates:
         """明細が 1 日も入っていないときは、止まる。"""
         database = tmp_path / "明細.sqlite"
         with closing(sqlite3.connect(database)) as connection:
-            connection.execute('CREATE TABLE "明細" ("年度" TEXT)')
+            connection.execute('CREATE TABLE "明細" ("年度" TEXT, "初日" TEXT, "終了日" TEXT)')
             connection.execute('CREATE TABLE "取込記録" ("年度" TEXT, "日付" TEXT)')
             connection.commit()
         query_folder = _make_queries(tmp_path / "queries", {"集計.sql": "SELECT 1 AS 番号"})
@@ -333,4 +333,29 @@ class TestQueries:
         with pytest.raises(ComkenError, match="行を超えました"):
             report.write_reports(
                 query_folder, tmp_path / "tables", result, database, ["2025-04-02"]
+            )
+
+
+class TestReviewFixes:
+    def test_column_name_containing_table_name_is_not_per_date(self):
+        """「判定」の表があっても、列の「判定結果」・コメント・文字では対象日ごとにしない。"""
+        sql = "SELECT 判定結果, '判定' AS 種類 FROM 明細 -- 対象日の明細 は使わない"
+        assert report._uses_target_date(sql, ["判定"]) is False
+        assert report._uses_target_date("SELECT * FROM 判定", ["判定"]) is True
+        assert report._uses_target_date('SELECT * FROM "対象日の明細"', []) is True
+
+    def test_same_target_date_twice_is_written_once(self):
+        assert report._parse_target_dates(["2025-04-02", "2025-04-02"]) == ["2025-04-02"]
+
+    def test_old_database_stops_with_guidance(self, tmp_path):
+        """前の版の SQLite は、集計でも素の sqlite3 のエラーでなく、消す案内で止まる。"""
+        database = tmp_path / "明細.sqlite"
+        with closing(sqlite3.connect(database)) as connection:
+            connection.execute('CREATE TABLE "取込記録" ("年度" TEXT, "ファイル" TEXT)')
+            connection.commit()
+        query_folder = _make_queries(tmp_path / "queries", {"集計.sql": "SELECT 1 AS 番号"})
+
+        with pytest.raises(ComkenError, match="前の版の形"):
+            report.write_reports(
+                query_folder, tmp_path / "tables", tmp_path / "集計.xlsx", database, ""
             )

@@ -11,7 +11,7 @@ import unicodedata
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
-from xml.etree.ElementTree import Element, iterparse
+from xml.etree.ElementTree import Element, ParseError, iterparse
 from zipfile import BadZipFile
 
 from comken.core.columns import column_number
@@ -57,7 +57,8 @@ def read_sheet(
     """
     try:
         return _read_values(path, sheet_name, header_row, last_names)
-    except (BadZipFile, InvalidFileException) as error:
+    except (BadZipFile, InvalidFileException, ParseError) as error:
+        # 中の XML が途中で切れているもの（コピー中に読んだときなど）も、開けない Excel にする
         raise ComkenError(
             "Excel のファイルとして開けません。Excel で開けるか確かめてください。"
         ) from error

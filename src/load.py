@@ -52,7 +52,8 @@ DATE_FORMAT = "%Y-%m-%d"
 # SQLite の 1 つの表に置ける列数
 MAX_COLUMNS = 2000
 # 先読みするファイル数（読んだ内容をメモリに持ち続けないため）
-# 同時に動かす本数。CPU の数より増やしても速くならない。メモリは 1 本で 200MB ほど使うので、
+# 同時に動かす本数。CPU の数より増やしても速くならない。メモリは 1 本で 110MB ほど（測った値。
+# 先に読んだ分を親が持つので、余裕を見て 200MB とみる）使うので、
 # 8GB の PC でも動くよう 16 本までにする。ほかの作業が重くなるときは 4 などに減らす
 WORKER_COUNT = min(os.cpu_count() or 1, 16)
 READ_AHEAD_FILES = WORKER_COUNT * 2
@@ -129,7 +130,7 @@ def load_years(
     read_count = 0
     # 1 つのファイルに並行して書くとロックで止まるので、書き込みは 1 つ
     with closing(sqlite3.connect(database_path, isolation_level=None)) as connection:
-        _check_not_old_database(connection, database_path)
+        check_not_old_database(connection, database_path)
         _create_record_table(connection)
         _create_detail_table(connection)
         # Excel の読み取りは並行で動かす（SQLite への書き込みはメインの Python だけ）
@@ -520,7 +521,7 @@ def _check_renamed(
     )
 
 
-def _check_not_old_database(connection: sqlite3.Connection, database_path: Path) -> None:
+def check_not_old_database(connection: sqlite3.Connection, database_path: Path) -> None:
     """前の版で作った明細.sqlite なら、黙って壊さずに止まる。"""
     row = connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'view' AND name = ?", (TABLE_NAME,)

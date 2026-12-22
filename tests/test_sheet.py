@@ -162,3 +162,24 @@ class _FakeExcel:
 
     def _read_computed_rows(self, sheet_name: str, min_row: int) -> list[tuple[object, ...]]:
         return [("番号", "右の列"), (2, "右の列"), (None, "右の列")]
+
+
+def test_broken_xml_is_reported_as_unreadable_excel(tmp_path):
+    """中の XML が途中で切れた Excel は、素の ParseError でなく「開けません」で止まる。"""
+    path = tmp_path / "壊れた_20250401.xlsx"
+    book = Workbook()
+    book.active.title = "明細"
+    book.active.append(["番号", "金額"])
+    for number in range(200):
+        book.active.append([number, number * 10])
+    book.save(path)
+    broken = tmp_path / "broken.xlsx"
+    with zipfile.ZipFile(path) as source, zipfile.ZipFile(broken, "w") as target:
+        for item in source.infolist():
+            data = source.read(item)
+            if item.filename.startswith("xl/worksheets/"):
+                data = data[: len(data) // 2]
+            target.writestr(item, data)
+
+    with pytest.raises(ComkenError, match="開けません"):
+        sheet.read_sheet(broken, "明細", 1, ["金額"])
