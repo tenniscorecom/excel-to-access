@@ -40,7 +40,7 @@
 | config.ini に [REPORT] の節がありません | `config.ini` に `[REPORT]` が無い | メッセージのとおり `[REPORT]` と `TARGET_DATES` を書き足す |
 | config.ini に [REPORT] の TARGET_DATES がありません | `config.ini` の `[REPORT]` に `TARGET_DATES` の行が無い | メッセージのとおり `TARGET_DATES` の行を書き足す |
 | 明細が 1 日も入っていません | SQLite の中身が空 | 先に `python main.py load` を動かす |
-| `ModuleNotFoundError: No module named 'comken'` | 共有サーバーの comken を読み込めない | 共有サーバーに繋がっているか確認する。繋がっているなら `launch.bat` の `PYTHON_LIBRARY` の場所が正しいかを管理者に確認する |
+| `ModuleNotFoundError: No module named 'comken'` | 共有サーバーの comken を読み込めない | 共有サーバーに繋がっているか確認する。繋がっているなら、PC の環境変数 `PYTHONPATH` に comken の場所が入っているかを管理者に確認する |
 
 ---
 
