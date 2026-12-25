@@ -60,7 +60,6 @@ Python から直接なら `python main.py load` / `python main.py report` です
 
 ```powershell
 python -m ruff check .
-python -m pytest tests
 ```
 
 `PYTHONPATH` に comken の場所が要ります。comken を移したら PC の環境変数 `PYTHONPATH` と `.vscode/settings.json` の 2 つを直します。
