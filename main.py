@@ -14,7 +14,7 @@ import argparse
 import logging
 import sys
 
-from comken import comken_logger, debug
+from comken import comken_logger, debug, dry_run
 from comken.exceptions import ComkenError, ConfigCreatedError
 
 from src import run
@@ -61,23 +61,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 if __name__ == "__main__":
-    # 単体で動かすので、ログの出力先をここで用意する（コンソールと logs/local-YYYY-MM-DD.log）。
-    comken_logger.setup_local_logging()
-    try:
-        with debug():
-            # 引数は単体で動かすときだけ読む（RPA 基盤の引数とぶつかると止まるため）
-            main(parse_args().step)
-    except ConfigCreatedError as e:
-        # 初回実行（config.ini が example から作られた直後）は、案内だけ出して
-        # 終了コード 1 で止まる。トレースバックは出さない（正常な手順なので）。
-        logger.warning("%s", e)
-        sys.exit(1)
-    except ComkenError as e:
-        # comken のエラーはメッセージに対処法が入っている（docs/ERRORS.md も参照）
-        logger.error("処理を中断しました: %s", e)
-        raise
-    except Exception:
-        logger.exception("予期しないエラーが発生しました")
+    # ━━ 動かし方はここで決める（config.ini・起動の引数では選ばない。コードを見れば分かるように）━━
+    # debug(False)   … debug() にすると、DEBUG のログも画面とファイルに出す
+    # dry_run(False) … dry_run() にすると、書き込み・削除をしない（試すとき）
+    #
+    # debug はログの準備より先に入る（準備のときに、出す細かさが決まる）。
+    # dry_run はログの準備より後に入る（「dry-run で動かしています」をログに残すため）
+    with debug(False):
+        # 単体で動かすので、ログの出力先をここで用意する（コンソールと logs/local-YYYY-MM-DD.log）。
+        comken_logger.setup_local_logging()
+        try:
+            with dry_run(False):
+                # 引数は単体で動かすときだけ読む（RPA 基盤の引数とぶつかると止まるため）
+                main(parse_args().step)
+        except ConfigCreatedError as e:
+            # 初回実行（config.ini が example から作られた直後）は、案内だけ出して
+            # 終了コード 1 で止まる。トレースバックは出さない（正常な手順なので）。
+            logger.warning("%s", e)
+            sys.exit(1)
+        except ComkenError as e:
+            # comken のエラーはメッセージに対処法が入っている（docs/ERRORS.md も参照）
+            logger.error("処理を中断しました: %s", e)
+            raise
+        except Exception:
+            logger.exception("予期しないエラーが発生しました")
         raise
 
 # ── 社内 RPA 基盤から実行する場合 ─────────────────────────────────────────────
@@ -93,8 +100,8 @@ if __name__ == "__main__":
 # 基盤が設定の初期化・時間計測・ログ設定をしてから main を呼ぶので、
 # setup_local_logging() は呼ばない（基盤のログと二重設定になるため）。
 #
-# dry-run / debug を一時的に有効化したい場合は、`main()` を `with dry_run():` /
-# `with debug():` で囲む形にする（プロセス全体への setter は用意していない）。
+# dry-run / debug は、上と同じく `with dry_run(...)` / `with debug(...)` で決める
+# （プロセス全体への setter は用意していない）。
 #
 # 1 つの工程だけ動かしたいときは、工程の名前を `main("load")` のように渡す
 # （`main()` は 2 つを順に動かす）。RPA 基盤の引数と argparse がぶつかると
